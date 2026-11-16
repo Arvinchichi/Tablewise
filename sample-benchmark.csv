@@ -1,0 +1,10 @@
+rows,mode,median_ms,p95_ms,query_plan
+1000,unindexed,0.0258,0.02751,CO-ROUTINE (subquery-1); SCAN history; USE TEMP B-TREE FOR ORDER BY; SCAN (subquery-1)
+1000,indexed,0.00319,0.00488,CO-ROUTINE (subquery-1); SEARCH history USING INDEX idx_history_user_time (user_id=?); SCAN (subquery-1)
+1000,cached,0.00101,0.00187,SEARCH profiles USING INTEGER PRIMARY KEY (rowid=?)
+10000,unindexed,0.23654,0.26544,CO-ROUTINE (subquery-1); SCAN history; USE TEMP B-TREE FOR ORDER BY; SCAN (subquery-1)
+10000,indexed,0.00533,0.00587,CO-ROUTINE (subquery-1); SEARCH history USING INDEX idx_history_user_time (user_id=?); SCAN (subquery-1)
+10000,cached,0.00097,0.00107,SEARCH profiles USING INTEGER PRIMARY KEY (rowid=?)
+100000,unindexed,2.49457,2.84525,CO-ROUTINE (subquery-1); SCAN history; USE TEMP B-TREE FOR ORDER BY; SCAN (subquery-1)
+100000,indexed,0.00641,0.00714,CO-ROUTINE (subquery-1); SEARCH history USING INDEX idx_history_user_time (user_id=?); SCAN (subquery-1)
+100000,cached,0.00095,0.001,SEARCH profiles USING INTEGER PRIMARY KEY (rowid=?)
