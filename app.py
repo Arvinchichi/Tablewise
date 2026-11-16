@@ -61,6 +61,10 @@ def init_db():
             start=(now()-dt.timedelta(days=i+1)).replace(hour=12,minute=0)
             res=db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,status) VALUES(1,1,?,?,2,?)',(start.isoformat(timespec='minutes'),(start+dt.timedelta(hours=1)).isoformat(timespec='minutes'),status)).lastrowid
             db.execute('INSERT INTO attendance_records VALUES(?,?,2,?)',(res,status,now().isoformat(timespec='minutes')))
+        # Upcoming bookings give each manager dashboard something to act on.
+        for table_id,party,user_id,days,hour,minute in [(2,2,1,1,18,0),(5,4,1,2,19,30),(9,3,3,1,20,0)]:
+            start=(now()+dt.timedelta(days=days)).replace(hour=hour,minute=minute)
+            db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(?,?,?,?,?)',(user_id,table_id,start.isoformat(timespec='minutes'),(start+dt.timedelta(minutes=90)).isoformat(timespec='minutes'),party))
         refresh_risk(db,1)
         db.commit()
     finally:
@@ -123,8 +127,27 @@ def dispatch(path, method, data, user, db):
         return {'id':rid}
     if path=='/api/reservations' and method=='GET':
         require(not manager or restaurant,403,'No restaurant assigned')
-        where,args=('s.id=?',(restaurant,)) if manager else ('r.user_id=?',(uid,))
-        rows=db.execute('SELECT r.*,s.name restaurant,t.label FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id WHERE '+where+' ORDER BY r.start_at DESC LIMIT 200',args)
+        clauses=[]; args=[]; order='r.start_at DESC'
+        if manager:
+            scope=str(data.get('scope') or 'all')
+            require(scope in ('all','upcoming','past'),400,'Invalid scope')
+            status=str(data.get('status') or '')
+            require(not status or status in ('booked','attended','no_show','cancelled'),400,'Invalid status')
+            clauses.append('s.id=?'); args.append(restaurant)
+            if data.get('table_id'):
+                clauses.append('t.id=?'); args.append(int(data['table_id']))
+            now_text=now().isoformat(timespec='minutes')
+            if scope=='upcoming': clauses.append('r.start_at>=?'); args.append(now_text)
+            elif scope=='past': clauses.append('r.start_at<?'); args.append(now_text)
+            if status: clauses.append('r.status=?'); args.append(status)
+            if scope=='upcoming': order='r.start_at ASC'
+            elif scope=='all':
+                # Upcoming first (soonest at the top), then history newest first.
+                order='(r.start_at<?) ASC, CASE WHEN r.start_at>=? THEN r.start_at END ASC, r.start_at DESC'
+                args.extend([now_text,now_text])
+        else:
+            clauses.append('r.user_id=?'); args.append(uid)
+        rows=db.execute('SELECT r.*,s.name restaurant,t.label,t.capacity FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id WHERE '+' AND '.join(clauses)+' ORDER BY '+order+' LIMIT 200',args)
         return {'reservations':[dict(r) for r in rows]}
     if path=='/api/status' and method=='POST':
         db.execute('BEGIN IMMEDIATE')
@@ -152,6 +175,9 @@ def dispatch(path, method, data, user, db):
         # Distinct people: avoid counting repeated bookings as separate customers.
         people=db.execute("SELECT COUNT(DISTINCT r.user_id) customers,COUNT(DISTINCT CASE WHEN p.flagged=1 THEN r.user_id END) flagged_customers FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id LEFT JOIN risk_profiles p ON p.user_id=r.user_id WHERE s.id=? AND r.status='booked' AND r.start_at>=?",(restaurant,now().isoformat(timespec='minutes'))).fetchone()
         result.update(dict(people)); result['flagged_ratio']=result['flagged_customers']/result['customers'] if result['customers'] else 0
+        result['restaurant']=dict(db.execute('SELECT id,name FROM restaurants WHERE id=?',(restaurant,)).fetchone())
+        result['managers']=[r['name'] for r in db.execute('SELECT name FROM users WHERE restaurant_id=? ORDER BY name',(restaurant,))]
+        result['tables']=[dict(r) for r in db.execute('SELECT id,label,capacity FROM dining_tables WHERE restaurant_id=? ORDER BY label',(restaurant,))]
         return result
     raise APIError(404,'Endpoint not found')
 

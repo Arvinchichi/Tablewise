@@ -93,13 +93,36 @@ class SystemTests(unittest.TestCase):
         self.assertNotIn('managers',d['restaurants'][0])
     def test_dashboard_and_ledger_scoped(self):
         self.call('reservations',dict(self.data,table_id=7))
-        self.assertEqual(self.call('dashboard',user=self.manager)['bookings'],0)
-        self.assertEqual(self.call('dashboard',user=self.manager3)['bookings'],1)
+        self.assertEqual(self.call('dashboard',user=self.manager)['bookings'],2)
+        self.assertEqual(self.call('dashboard',user=self.manager3)['bookings'],2)
         rows=self.call('reservations',user=self.manager)['reservations']
         self.assertEqual({r['restaurant'] for r in rows},{'Jade & Juniper'})
-        self.assertEqual(len(rows),4)
+        self.assertEqual(len(rows),6)
         other=self.call('reservations',user=self.manager3)['reservations']
-        self.assertEqual([r['restaurant'] for r in other],['Ember Kitchen'])
+        self.assertEqual(len(other),2)
+        self.assertEqual({r['restaurant'] for r in other},{'Ember Kitchen'})
+    def test_manager_overview_payload(self):
+        d=self.call('dashboard',user=self.manager)
+        self.assertEqual(d['restaurant'],{'id':1,'name':'Jade & Juniper'})
+        self.assertEqual(d['managers'],['Jamie Wong','Robin Chan'])
+        self.assertEqual([t['label'] for t in d['tables']],['T01','T02','T03','T04','T05','T06'])
+        self.assertEqual((d['bookings'],d['guests'],d['flagged_customers']),(2,6,1))
+        self.assertNotIn('user_id',d)
+    def test_manager_reservation_filters(self):
+        upcoming=self.call('reservations',{'scope':'upcoming'},self.manager,method='GET')['reservations']
+        self.assertEqual(len(upcoming),2)
+        self.assertEqual(upcoming,[r for r in sorted(upcoming,key=lambda r:r['start_at'])])
+        self.assertEqual(len(self.call('reservations',{'scope':'past'},self.manager,method='GET')['reservations']),4)
+        self.assertEqual(self.call('reservations',{'status':'cancelled'},self.manager,method='GET')['reservations'],[])
+        self.assertEqual([r['label'] for r in self.call('reservations',{'table_id':2},self.manager,method='GET')['reservations']],['T02'])
+        self.assertEqual(self.call('reservations',{'table_id':7},self.manager,method='GET')['reservations'],[])
+        everything=self.call('reservations',{},self.manager,method='GET')['reservations']
+        self.assertEqual(len(everything),6)
+        self.assertEqual([r['status'] for r in everything[:2]],['booked','booked'])
+        with self.assertRaises(app.APIError) as ctx:self.call('reservations',{'scope':'bogus'},self.manager,method='GET')
+        self.assertEqual(ctx.exception.status,400)
+        with self.assertRaises(app.APIError) as ctx:self.call('reservations',{'status':'bogus'},self.manager,method='GET')
+        self.assertEqual(ctx.exception.status,400)
     def test_manager_cannot_operate_other_restaurant(self):
         rid=self.past_booking(7)
         with self.assertRaises(app.APIError) as ctx:self.call('status',{'id':rid,'status':'attended'},self.manager)

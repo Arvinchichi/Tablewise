@@ -24,6 +24,10 @@ erDiagram
 
 **数据库触发器约束 INSERT；当前应用不提供改期、修改桌位和直接更新容量的接口。将来添加这些接口需要同等 UPDATE 触发器和事务验证。**
 
+## Manager workspace
+
+经理登录后直接进入工作台，不显示 Discover、餐厅卡片、可用餐桌展开或顾客预约台账；顾客界面保持原样。工作台一次 `GET /api/dashboard` 取得指标、餐厅摘要、同店经理和餐桌清单，再按「时间范围 / 状态 / 餐桌」拉取预约列表。三个筛选都下推为 SQL 谓词（而非取回 200 行后在前端过滤），因此历史记录不会被「最新 200 条」挤掉；`scope=all` 用 `(start_at<now) ASC` 把未来预约排在前面，未来按升序、历史按降序。新增餐桌是工作台唯一的写入入口，餐厅由会话决定，前端不再传 `restaurant_id`。
+
 ## No-show risk
 
 最近 20 次已完成预约（attended/no_show），按 UTC 开始时间及主键倒序。取消与尚未结束的 booked 不计入分母。已完成次数至少 3 次，且爽约比例 >=30% 时标记为高风险。这是可解释的课程规则，不是训练出的预测模型；不使用其比例推断个体到店概率。
@@ -44,6 +48,11 @@ WHERE t.restaurant_id = ? ORDER BY r.start_at DESC LIMIT 200;
 
 -- Co-managers of a restaurant; idx_restaurant_managers supports this lookup.
 SELECT name FROM users WHERE restaurant_id = ? ORDER BY name;
+
+-- Manager workspace: upcoming bookings of one restaurant, soonest first.
+SELECT r.* FROM reservations r JOIN dining_tables t ON t.id = r.table_id
+WHERE t.restaurant_id = ? AND r.start_at >= ? AND r.status = ?
+ORDER BY r.start_at LIMIT 200;
 
 -- A table's overlapping active allocations; parameters are UTC.
 SELECT id FROM reservations
