@@ -11,28 +11,34 @@ python app.py
 
 打开 http://127.0.0.1:8000 。Windows 可将 `python` 替换为 `py`。
 
-| 角色 | 邮箱 | 密码 |
-| --- | --- | --- |
-| 顾客 | customer@demo.test | Demo12345! |
-| 餐厅经理 | manager@demo.test | Demo12345! |
-| 第二位顾客 | other@demo.test | Demo12345! |
+| 角色 | 邮箱 | 密码 | 所属餐厅 |
+| --- | --- | --- | --- |
+| 顾客 | customer@demo.test | Demo12345! | — |
+| 餐厅经理 | manager@demo.test | Demo12345! | Jade & Juniper |
+| 餐厅经理 | manager2@demo.test | Demo12345! | Jade & Juniper |
+| 餐厅经理 | manager3@demo.test | Demo12345! | Ember Kitchen |
+| 第二位顾客 | other@demo.test | Demo12345! | — |
 
-初始化创建 3 家餐厅、18 张餐桌、3 个演示账号和 4 条已结束的历史预约。重复初始化会拒绝覆盖已有数据库。
+初始化创建 3 家餐厅、18 张餐桌、5 个演示账号和 4 条已结束的历史预约；Jade & Juniper 由两位经理共管，Ember Kitchen 一位经理，Sora Dining 暂无经理。重复初始化会拒绝覆盖已有数据库。数据库带 `user_version` 校验，用旧结构的 `restaurant.db` 启动会明确报错，需删除后重新初始化。
 
 1. 顾客登录，搜索餐厅，选择未来的日期、人数和时长，查询可用餐桌并预约。
 2. Reservations 查看自己的预约，可以在开始前取消。
-3. 退出，经理登录，查看所管理餐厅的预约和风险汇总，可新增餐桌。
+3. 退出，经理登录，只看到自己所属餐厅的卡片、预约和风险汇总，可为该餐厅新增餐桌；同店其他经理看到同一批数据。
 4. 预约开始后可记为到店，结束后可记为爽约；终态不可重复修改。
 5. 使用多个浏览器会话测试并发；也可运行下方自动化测试。
 
 浏览器按用户本地时区输入和展示时间；API 转换后统一使用 UTC。数据库时间文本是没有时区后缀的 UTC ISO 8601，精确到分钟。
+
+## 数据模型
+
+餐厅与经理是 1:N：一家餐厅可以绑定多名经理，每名经理只属于一家餐厅。关系落在 `users.restaurant_id` 外键上，不需要中间表；`CHECK((role='manager')=(restaurant_id IS NOT NULL))` 保证经理必有餐厅、顾客必无餐厅。经理的餐厅归属只通过初始化数据或直接改库维护，应用不提供绑定/解绑界面。所有经理接口都从会话取餐厅 id，客户端传入的其他餐厅 id 会被拒绝。
 
 ## 文件结构
 
 - `app.py`：WSGI HTTP/API、认证、角色权限、业务事务、风险计算与演示数据。
 - `schema.sql`：关系模式、约束、索引、容量与冲突触发器。
 - `static/`：响应式顾客及经理界面，无外部资源依赖。
-- `tests/test_app.py`：11 项 API/业务/并发测试，使用隔离临时数据库。
+- `tests/test_app.py`：18 项 API/业务/并发/权限隔离测试，使用隔离临时数据库。
 - `benchmark.py`：确定性模拟数据生成与查询效率评测；不修改应用数据库。
 - `DESIGN.md`：ER 图、事务、风险定义、示例查询和实现边界。
 - `sample-benchmark.csv`：本次环境的实际测量结果，不代表生产性能。
@@ -48,9 +54,9 @@ python benchmark.py --sizes 1000 10000 100000 --output benchmark-results.csv
 
 ## API
 
-读接口：`GET /api/me`、`/api/restaurants?q=`、`/api/availability?restaurant_id=&start_at=&duration=&party_size=`、`/api/reservations`、`/api/dashboard`。
+读接口：`GET /api/me`、`/api/restaurants?q=`、`/api/availability?restaurant_id=&start_at=&duration=&party_size=`、`/api/reservations`、`/api/dashboard`。其中 `/api/restaurants` 对经理只返回其所属餐厅（附同店经理名单），`/api/availability`、`/api/reservations`、`/api/dashboard` 对经理按所属餐厅过滤，访问其他餐厅返回 403；顾客不受这些限制。
 
-写接口：`POST /api/login`、`/api/logout`、`/api/reservations`、`/api/status`、`/api/tables`。请求为 JSON，需携带 `X-Requested-With: TableWise`；认证由 HttpOnly、SameSite=Strict 会话 Cookie 维护。参考 `static/app.js` 的参数。生产 HTTPS 部署时必须追加 Secure Cookie。
+写接口：`POST /api/login`、`/api/logout`、`/api/reservations`、`/api/status`、`/api/tables`。请求为 JSON，需携带 `X-Requested-With: TableWise`；认证由 HttpOnly、SameSite=Strict 会话 Cookie 维护。`/api/tables` 的餐厅由会话决定，请求体只需 `label` 与 `capacity`，带上其他餐厅的 `restaurant_id` 会被拒绝。参考 `static/app.js` 的参数。生产 HTTPS 部署时必须追加 Secure Cookie。
 
 ## 获取代码与协作
 

@@ -13,6 +13,7 @@ from socketserver import ThreadingMixIn
 
 ROOT = Path(__file__).parent
 DB = os.environ.get('DATABASE_PATH', str(ROOT / 'restaurant.db'))
+SCHEMA_VERSION = 2  # Bumped when users.restaurant_id replaced restaurants.manager_id.
 SESSIONS = {}  # Single-process demo sessions; restart requires login again.
 
 def now():
@@ -36,14 +37,23 @@ def refresh_risk(db, uid):
     db.execute('INSERT OR REPLACE INTO risk_profiles VALUES(?,?,?,?,?)', (uid,n,s,int(n>=3 and s/n>=.3),now().isoformat(timespec='minutes')))
 
 def init_db():
-    with connect() as db:
+    db=connect()
+    try:
         db.execute('PRAGMA journal_mode=WAL')
         db.executescript((ROOT/'schema.sql').read_text())
         db.execute('BEGIN IMMEDIATE')
-        for email,name,role in [('customer@demo.test','Alex Chen','customer'),('manager@demo.test','Jamie Wong','manager'),('other@demo.test','Taylor Lee','customer')]:
-            db.execute('INSERT INTO users(email,name,password,role) VALUES(?,?,?,?)',(email,name,password('Demo12345!'),role))
+        restaurants={}
         for name,cuisine,location in [('Jade & Juniper','Modern Chinese','Central'),('Ember Kitchen','Contemporary Grill','Kowloon'),('Sora Dining','Japanese','Wan Chai')]:
-            rid=db.execute('INSERT INTO restaurants(manager_id,name,cuisine,location) VALUES(2,?,?,?)',(name,cuisine,location)).lastrowid
+            restaurants[name]=db.execute('INSERT INTO restaurants(name,cuisine,location) VALUES(?,?,?)',(name,cuisine,location)).lastrowid
+        # Jade & Juniper has two managers, Ember Kitchen one, Sora Dining none (a store without a manager).
+        accounts=[('customer@demo.test','Alex Chen','customer',None),
+                  ('manager@demo.test','Jamie Wong','manager',restaurants['Jade & Juniper']),
+                  ('other@demo.test','Taylor Lee','customer',None),
+                  ('manager2@demo.test','Robin Chan','manager',restaurants['Jade & Juniper']),
+                  ('manager3@demo.test','Sam Patel','manager',restaurants['Ember Kitchen'])]
+        for email,name,role,rid in accounts:
+            db.execute('INSERT INTO users(email,name,password,role,restaurant_id) VALUES(?,?,?,?,?)',(email,name,password('Demo12345!'),role,rid))
+        for rid in restaurants.values():
             for i,cap in enumerate([2,2,4,4,6,8],1):
                 db.execute('INSERT INTO dining_tables(restaurant_id,label,capacity) VALUES(?,?,?)',(rid,f'T{i:02}',cap))
         # Seed completed history to make risk calculation demonstrable.
@@ -53,6 +63,8 @@ def init_db():
             db.execute('INSERT INTO attendance_records VALUES(?,?,2,?)',(res,status,now().isoformat(timespec='minutes')))
         refresh_risk(db,1)
         db.commit()
+    finally:
+        db.close()
 
 class APIError(Exception):
     def __init__(self, status, message): self.status,self.message=status,message
@@ -73,21 +85,32 @@ def interval(data):
 def dispatch(path, method, data, user, db):
     if path=='/api/me': return {'user':user}
     require(user,401,'Please sign in')
-    uid=user['id']; manager=user['role']=='manager'
+    uid=user['id']; manager=user['role']=='manager'; restaurant=user.get('restaurant_id')
     if path=='/api/restaurants':
-        rows=[dict(r) for r in db.execute('SELECT * FROM restaurants WHERE name LIKE ? OR cuisine LIKE ? OR location LIKE ?',tuple(['%'+str(data.get('q',''))+'%']*3))]
+        like=tuple(['%'+str(data.get('q',''))+'%']*3)
+        if manager:
+            # Managers only ever see the single restaurant they belong to.
+            require(restaurant,403,'No restaurant assigned')
+            rows=[dict(r) for r in db.execute('SELECT * FROM restaurants WHERE id=? AND (name LIKE ? OR cuisine LIKE ? OR location LIKE ?)',(restaurant,)+like)]
+            team=[r['name'] for r in db.execute('SELECT name FROM users WHERE restaurant_id=? ORDER BY name',(restaurant,))]
+            for row in rows: row['managers']=team
+        else:
+            rows=[dict(r) for r in db.execute('SELECT * FROM restaurants WHERE name LIKE ? OR cuisine LIKE ? OR location LIKE ?',like)]
         return {'restaurants':rows}
     if path=='/api/tables' and method=='POST':
         require(manager,403,'Manager access required')
-        rid=int(data['restaurant_id'])
-        require(db.execute('SELECT 1 FROM restaurants WHERE id=? AND manager_id=?',(rid,uid)).fetchone(),403,'Restaurant access denied')
+        require(restaurant,403,'No restaurant assigned')
+        # The restaurant comes from the session; a mismatching client value is rejected.
+        require(int(data.get('restaurant_id',restaurant))==restaurant,403,'Restaurant access denied')
         cap=int(data['capacity']); label=str(data['label']).strip()
         require(1<=cap<=20 and 1<=len(label)<=30,400,'Invalid table details')
-        db.execute('INSERT INTO dining_tables(restaurant_id,label,capacity) VALUES(?,?,?)',(rid,label,cap))
+        db.execute('INSERT INTO dining_tables(restaurant_id,label,capacity) VALUES(?,?,?)',(restaurant,label,cap))
         return {'ok':True}
     if path=='/api/availability':
         start,end,party=interval(data)
-        rows=db.execute("SELECT t.* FROM dining_tables t WHERE restaurant_id=? AND capacity>=? AND NOT EXISTS(SELECT 1 FROM reservations r WHERE r.table_id=t.id AND r.status!='cancelled' AND r.start_at<? AND r.end_at>?) ORDER BY capacity,id",(int(data['restaurant_id']),party,end,start))
+        requested=int(data['restaurant_id'])
+        if manager: require(restaurant and requested==restaurant,403,'Restaurant access denied')
+        rows=db.execute("SELECT t.* FROM dining_tables t WHERE restaurant_id=? AND capacity>=? AND NOT EXISTS(SELECT 1 FROM reservations r WHERE r.table_id=t.id AND r.status!='cancelled' AND r.start_at<? AND r.end_at>?) ORDER BY capacity,id",(requested,party,end,start))
         return {'tables':[dict(r) for r in rows]}
     if path=='/api/reservations' and method=='POST':
         require(not manager,403,'Use a customer account to book')
@@ -99,20 +122,21 @@ def dispatch(path, method, data, user, db):
         db.commit()
         return {'id':rid}
     if path=='/api/reservations' and method=='GET':
-        where,args=('s.manager_id=?',(uid,)) if manager else ('r.user_id=?',(uid,))
+        require(not manager or restaurant,403,'No restaurant assigned')
+        where,args=('s.id=?',(restaurant,)) if manager else ('r.user_id=?',(uid,))
         rows=db.execute('SELECT r.*,s.name restaurant,t.label FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id WHERE '+where+' ORDER BY r.start_at DESC LIMIT 200',args)
         return {'reservations':[dict(r) for r in rows]}
     if path=='/api/status' and method=='POST':
         db.execute('BEGIN IMMEDIATE')
-        row=db.execute('SELECT r.*,s.manager_id FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id WHERE r.id=?',(int(data['id']),)).fetchone()
+        row=db.execute('SELECT r.*,s.id restaurant_id FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id WHERE r.id=?',(int(data['id']),)).fetchone()
         require(row,404,'Reservation not found')
         status=data['status']
         require(row['status']=='booked',409,'Reservation already finalized')
         if status=='cancelled':
-            require(row['user_id']==uid or row['manager_id']==uid,403,'Access denied')
+            require(row['user_id']==uid or (manager and row['restaurant_id']==restaurant),403,'Access denied')
             require(row['start_at']>now().isoformat(timespec='minutes'),409,'Booking has already started')
         else:
-            require(manager and row['manager_id']==uid,403,'Manager access required')
+            require(manager and row['restaurant_id']==restaurant,403,'Manager access required')
             require(status in ('attended','no_show'),400,'Invalid attendance status')
             cutoff=row['end_at'] if status=='no_show' else row['start_at']
             require(cutoff<=now().isoformat(timespec='minutes'),409,'Too early to record this outcome')
@@ -122,10 +146,11 @@ def dispatch(path, method, data, user, db):
         return {'ok':True}
     if path=='/api/dashboard':
         require(manager,403,'Manager access required')
-        row=db.execute("SELECT COUNT(*) bookings,COALESCE(SUM(r.party_size),0) guests,COALESCE(SUM(COALESCE(p.flagged,0)),0) flagged FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id LEFT JOIN risk_profiles p ON p.user_id=r.user_id WHERE s.manager_id=? AND r.status='booked' AND r.start_at>=?",(uid,now().isoformat(timespec='minutes'))).fetchone()
+        require(restaurant,403,'No restaurant assigned')
+        row=db.execute("SELECT COUNT(*) bookings,COALESCE(SUM(r.party_size),0) guests,COALESCE(SUM(COALESCE(p.flagged,0)),0) flagged FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id LEFT JOIN risk_profiles p ON p.user_id=r.user_id WHERE s.id=? AND r.status='booked' AND r.start_at>=?",(restaurant,now().isoformat(timespec='minutes'))).fetchone()
         result=dict(row)
         # Distinct people: avoid counting repeated bookings as separate customers.
-        people=db.execute("SELECT COUNT(DISTINCT r.user_id) customers,COUNT(DISTINCT CASE WHEN p.flagged=1 THEN r.user_id END) flagged_customers FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id LEFT JOIN risk_profiles p ON p.user_id=r.user_id WHERE s.manager_id=? AND r.status='booked' AND r.start_at>=?",(uid,now().isoformat(timespec='minutes'))).fetchone()
+        people=db.execute("SELECT COUNT(DISTINCT r.user_id) customers,COUNT(DISTINCT CASE WHEN p.flagged=1 THEN r.user_id END) flagged_customers FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id LEFT JOIN risk_profiles p ON p.user_id=r.user_id WHERE s.id=? AND r.status='booked' AND r.start_at>=?",(restaurant,now().isoformat(timespec='minutes'))).fetchone()
         result.update(dict(people)); result['flagged_ratio']=result['flagged_customers']/result['customers'] if result['customers'] else 0
         return result
     raise APIError(404,'Endpoint not found')
@@ -155,10 +180,10 @@ def application(env,start_response):
         user=session['user'] if session and session['expires']>now() else None
         db=connect()
         if path=='/api/login' and method=='POST':
-            row=db.execute('SELECT * FROM users WHERE email=?',(str(data.get('email','')).lower().strip(),)).fetchone()
+            row=db.execute('SELECT u.*,r.name restaurant_name FROM users u LEFT JOIN restaurants r ON r.id=u.restaurant_id WHERE u.email=?',(str(data.get('email','')).lower().strip(),)).fetchone()
             candidate=password(str(data.get('password','')),row['password'].split(':')[0]) if row else password(str(data.get('password','')))
             require(row and hmac.compare_digest(candidate,row['password']),401,'Invalid email or password')
-            user={k:row[k] for k in ('id','name','email','role')}; token=secrets.token_urlsafe(32)
+            user={k:row[k] for k in ('id','name','email','role','restaurant_id','restaurant_name')}; token=secrets.token_urlsafe(32)
             SESSIONS[token]={'user':user,'expires':now()+dt.timedelta(hours=8)}
             headers.append(('Set-Cookie',f'session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800'))
             result={'user':user}
@@ -190,5 +215,9 @@ if __name__=='__main__':
         init_db(); print('Demo database initialized.')
     else:
         if not Path(DB).exists(): raise SystemExit('Run python app.py --init first.')
+        check=connect()
+        try: version=check.execute('PRAGMA user_version').fetchone()[0]
+        finally: check.close()
+        if version!=SCHEMA_VERSION: raise SystemExit(f'Database schema is version {version}, expected {SCHEMA_VERSION}. Delete restaurant.db (and any -wal/-shm files) and run python app.py --init again.')
         with make_server('127.0.0.1',args.port,application,server_class=ThreadedServer) as server:
             print(f'TableWise: http://127.0.0.1:{args.port}',flush=True); server.serve_forever()
