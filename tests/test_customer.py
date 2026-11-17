@@ -1,4 +1,5 @@
 """What a diner can discover and see about their own bookings."""
+import datetime as dt
 import unittest
 
 from support import ApiCase, local_iso
@@ -64,6 +65,37 @@ class CustomerTests(ApiCase):
             self.expect(403, self.call, path, user=self.customer)
         self.expect(403, self.call, 'tables', {'label': 'T99', 'capacity': 4}, user=self.customer)
         self.expect(403, self.call, 'reservations', {'table_id': 2, 'start_at': local_iso(12, 0, 4), 'party_size': 2, 'duration': 60}, user=self.manager)
+
+
+    def test_venue_page_offers_the_sitting_lengths_the_manager_set(self):
+        day = local_iso(18, 0, 3)[:10]
+        page = self.call('restaurants/1', {'date': day, 'party_size': 2}, method='GET')
+        self.assertEqual(page['durations'], [60, 90, 120])
+        self.assertEqual(page['duration'], 90, 'the default sitting is the middle one')
+        short = self.call('restaurants/1', {'date': day, 'party_size': 2, 'duration': 60, 'slot_limit': 24}, method='GET')
+        long = self.call('restaurants/1', {'date': day, 'party_size': 2, 'duration': 120, 'slot_limit': 24}, method='GET')
+
+        def last_start(data):
+            return max(int(slot['label'][:2]) * 60 + int(slot['label'][3:]) for slot in data['slots'])
+
+        self.assertLess(last_start(long), last_start(short), 'a longer sitting has to start earlier')
+        self.expect(400, self.call, 'restaurants/1', {'date': day, 'duration': 45}, method='GET')
+
+    def test_the_chosen_sitting_is_what_gets_booked(self):
+        page = self.call('restaurants/1', {'date': local_iso(18, 0, 3)[:10], 'party_size': 2, 'duration': 60}, method='GET')
+        start = page['slots'][0]['start_at']
+        rid = self.call('reservations', {'table_id': 2, 'start_at': start, 'party_size': 2, 'duration': 60})['id']
+        row = self.call('reservations/%d' % rid)['reservation']
+        self.assertEqual(row['start_at'], start)
+        self.assertEqual((dt.datetime.fromisoformat(row['end_at']) - dt.datetime.fromisoformat(row['start_at'])).total_seconds(), 3600)
+        self.expect(400, self.call, 'reservations', {'table_id': 3, 'start_at': start, 'party_size': 2, 'duration': 45})
+
+    def test_availability_respects_the_chosen_sitting(self):
+        start = local_iso(19, 0, 3)
+        self.assertTrue(self.call('availability', {'restaurant_id': 1, 'start_at': start, 'party_size': 2, 'duration': 120})['open'])
+        late = self.call('availability', {'restaurant_id': 1, 'start_at': local_iso(21, 0, 3), 'party_size': 2, 'duration': 120})
+        self.assertFalse(late['open'], 'a 120-minute sitting at 21:00 would run past closing')
+        self.assertTrue(late['next_slots'])
 
 
 if __name__ == '__main__':

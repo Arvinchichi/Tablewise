@@ -1,5 +1,6 @@
 """Booking lifecycle from the diner's point of view: create, conflict, cancel, move."""
 import concurrent.futures
+import sqlite3
 import unittest
 
 from support import ApiCase, local_iso
@@ -68,6 +69,20 @@ class BookingTests(ApiCase):
         self.call('waitlist', {'restaurant_id': 1, 'date': local_iso(19, 0, 3)[:10], 'from_min': 1140, 'to_min': 1200, 'party_size': 2})
         after = {t['label'] for t in self.call('availability', query)['tables']}
         self.assertEqual(after, before, 'a waiting-list request must not remove a table from availability')
+
+    def test_a_sitting_must_finish_before_the_kitchen_closes(self):
+        # Lunch closes at 14:30 and a 120-minute sitting from 13:00 would run to 15:00.
+        self.expect(409, self.call, 'reservations', {'table_id': 2, 'start_at': local_iso(13, 0, 3), 'party_size': 2, 'duration': 120})
+
+    def test_reschedule_cannot_leave_service_hours(self):
+        rid = self.book(table=2, hour=12, duration=60)
+        self.expect(409, self.call, 'reservations/%d/reschedule' % rid, {'start_at': local_iso(3, 0, 3), 'duration': 60}, method='POST')
+
+    def test_outside_hours_cannot_be_written_even_with_direct_sql(self):
+        night = local_iso(3, 0, 3)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.insert('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(3,2,?,?,2)',
+                        (night, local_iso(4, 30, 3)))
 
 
 if __name__ == '__main__':

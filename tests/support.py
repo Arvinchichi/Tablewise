@@ -13,6 +13,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app  # noqa: E402
 
 
+TIMEZONE = 480  # every venue in the demo runs on Hong Kong time
+
+
+def frozen_now(hour=12, minute=40):
+    """Today at a fixed wall-clock time, as naive UTC.
+
+    Tests describe events relative to `now` ("a sitting that ended ten minutes
+    ago"), so they must not depend on the moment the suite happens to run. 12:40
+    sits inside Jade & Juniper's lunch service, which is the busiest window.
+    """
+    local = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None, microsecond=0) + dt.timedelta(minutes=TIMEZONE)
+    return local.replace(hour=hour, minute=minute, second=0) - dt.timedelta(minutes=TIMEZONE)
+
+
 def local_iso(hour, minute=0, days=1, restaurant=1):
     """UTC text for a wall-clock time on the venue's own clock."""
     db = app.connect()
@@ -49,7 +63,14 @@ class ApiCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         app.DB = str(Path(self._tmp.name) / 'test.db')
         app.SESSIONS.clear()
+        self.set_clock(12, 40)
         app.init_db()
+
+    def set_clock(self, hour, minute=0):
+        """Pin the application clock so time-window rules are testable."""
+        stamp = frozen_now(hour, minute)
+        app.now = lambda: stamp
+        return stamp
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -90,7 +111,19 @@ class ApiCase(unittest.TestCase):
         return (app.now() - dt.timedelta(minutes=minutes)).isoformat(timespec='minutes')
 
     def unresolved_booking(self, table=4, minutes_since_end=10):
-        """A booking whose service window has closed but whose outcome is unrecorded."""
+        """A 60-minute sitting that has ended but whose outcome is unrecorded.
+
+        Fixed at 11:30-12:30 on the frozen clock (12:40), so the row is inside the
+        venue's lunch service: the schema refuses anything else.
+        """
         end = self.minutes_ago(minutes_since_end)
-        start = (dt.datetime.fromisoformat(end) - dt.timedelta(minutes=90)).isoformat(timespec='minutes')
+        start = (dt.datetime.fromisoformat(end) - dt.timedelta(minutes=60)).isoformat(timespec='minutes')
         return self.insert('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(3,?,?,?,2)', (table, start, end))
+
+    def periods(self, weekday=0, restaurant=1):
+        db = app.connect()
+        try:
+            return [dict(r) for r in db.execute(
+                'SELECT * FROM service_periods WHERE restaurant_id=? AND weekday=? ORDER BY open_min', (restaurant, weekday))]
+        finally:
+            db.close()
