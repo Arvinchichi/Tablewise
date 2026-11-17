@@ -4,7 +4,7 @@
 (function () {
   'use strict';
 
-  const DURATION = 90;           // every slot the API offers is a 90-minute sitting
+  const FALLBACK_SITTING = 90;   // only used if the venue reports no sittings at all
   const SUMMARY_TTL = 60000;     // 60s cache for the per-date availability summary
   const PERIODS = [
     { value: 'any', label: 'Any' },
@@ -374,6 +374,10 @@
       party: partySize(query.party, 2),
       date: query.date || todayIso(),
       period: PERIODS.some((item) => item.value === query.period) ? query.period : 'any',
+      /* null on the first load: the API's own default sitting applies, then the
+         response tells us which one it used (see loadDetail). */
+      duration: null,
+      durations: [],
       restaurant: {},
       periods: [],
       slots: [],
@@ -591,6 +595,7 @@
       };
       fact('Restaurant', venue.name || 'Restaurant');
       fact('When', dateLabel(chosenDay) + ' · ' + chosenClock);
+      fact('Sitting', (state.duration || FALLBACK_SITTING) + ' minutes');
       fact('Table', table.label + ' · seats ' + table.capacity);
       fact('Party', guests(state.party));
       body.append(facts);
@@ -613,7 +618,7 @@
           await TW.api('reservations', {
             table_id: table.id,
             start_at: state.selected,
-            duration: DURATION,
+            duration: state.duration || FALLBACK_SITTING,
             party_size: state.party,
             note: note.value.trim()
           }, 'POST');
@@ -649,6 +654,19 @@
         refreshDetail();
       });
       controls.append(TW.field('Date', dateInput));
+      const sittings = state.durations.length ? state.durations : [state.duration || FALLBACK_SITTING];
+      const sittingBlock = chipGroup({
+        id: 'venue-sitting-label',
+        label: 'Sitting',
+        items: sittings.map((minutes) => ({ value: String(minutes), label: minutes + ' min' })),
+        value: state.duration,
+        onPick: (value) => {
+          state.duration = Number(value);
+          sittingBlock.sync(value);
+          refreshDetail();
+        }
+      });
+      controls.append(sittingBlock);
       const periodBlock = chipGroup({
         id: 'venue-period-label',
         label: 'Meal',
@@ -786,7 +804,7 @@
       try {
         data = await TW.api('availability?restaurant_id=' + state.id
           + '&start_at=' + encodeURIComponent(start)
-          + '&duration=' + DURATION
+          + '&duration=' + (state.duration || FALLBACK_SITTING)
           + '&party_size=' + state.party
           + '&nearby=1');
       } catch (error) {
@@ -803,10 +821,14 @@
       TW.clear(results);
       const detail = await TW.api('restaurants/' + state.id
         + '?date=' + encodeURIComponent(state.date)
-        + '&party_size=' + state.party);
+        + '&party_size=' + state.party
+        + (state.duration ? '&duration=' + state.duration : ''));
       state.restaurant = detail.restaurant || {};
       state.periods = detail.service_periods || [];
       state.slots = detail.slots || [];
+      state.durations = detail.durations && detail.durations.length ? detail.durations : [];
+      if (detail.duration) state.duration = detail.duration;
+      if (!state.durations.length) state.durations = [state.duration || FALLBACK_SITTING];
       state.selected = null;
       state.selectedLabel = null;
       renderHead();
@@ -947,6 +969,9 @@
       top.append(left);
       const side = TW.el('div', null, 'booking-side');
       side.append(TW.badge(statusText(booking.status), statusKind(booking.status)));
+      /* Only what the restaurant actually confirmed: a cancelled or attended
+         booking never gets the badge on the strength of its status. */
+      if (booking.confirmed) side.append(TW.badge('Confirmed by restaurant', 'accent'));
       if (future && !started) side.append(TW.el('span', 'Starts ' + TW.delay(booking.start_at), 'countdown'));
       if (future && started) side.append(TW.el('span', 'Sitting has started', 'countdown is-live'));
       top.append(side);
