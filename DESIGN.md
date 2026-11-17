@@ -4,37 +4,71 @@
 
 Browser → JSON/HTTP → Python WSGI service → SQLite (WAL + foreign keys).
 
+前端没有构建步骤：`index.html` 只是外壳，`core.js` 提供请求、路由、反馈与覆盖层，`manager.js` / `customer.js` 各自渲染一端，`base.css` 是共享令牌与组件，两端各有一份样式补充。视图由脚本渲染，因此两端可以并行开发而不改同一个文件。
+
 ```mermaid
 erDiagram
   RESTAURANTS ||--o{ USERS : "has managers"
-  USERS ||--o{ RESERVATIONS : makes
   RESTAURANTS ||--o{ DINING_TABLES : contains
+  RESTAURANTS ||--o{ SERVICE_PERIODS : opens
+  RESTAURANTS ||--o{ WAITLIST_REQUESTS : receives
+  USERS ||--o{ RESERVATIONS : makes
+  USERS ||--o{ WAITLIST_REQUESTS : asks
   DINING_TABLES ||--o{ RESERVATIONS : allocated
   RESERVATIONS ||--o| ATTENDANCE_RECORDS : records
   USERS ||--o| RISK_PROFILES : summarizes
 ```
 
-实体表以用户、餐厅、餐桌、预约为中心，字段依赖主键，按 3NF 组织。餐厅与经理是 1:N：关系落在 `users.restaurant_id` 外键，一家餐厅可有多名经理，每名经理只属于一家餐厅。`CHECK((role='manager')=(restaurant_id IS NOT NULL))` 把角色与归属的一致性交给数据库；`idx_restaurant_managers` 支持同店经理查询。经理归属只由初始化数据或直接改库维护，应用不提供绑定界面。Attendance 与预约状态有受控冗余：状态支持业务检索，attendance 保存操作人与时间。风险缓存是有意的反规范化，应用在记录终态的同一事务内刷新。直接绕过应用修改历史后需要重建缓存。
+实体表以用户、餐厅、餐桌、营业时段、预约为中心，字段依赖主键，按 3NF 组织。餐厅与经理是 1:N：关系落在 `users.restaurant_id` 外键；`CHECK((role='manager')=(restaurant_id IS NOT NULL))` 把角色与归属的一致性交给数据库。`service_periods` 按「周几 + 餐段」存本地分钟数，一家餐厅一周最多 14 条；`dining_tables.active` 是软删除，保留历史预约外键。`waitlist_requests` 只是「有空位请通知我」的请求，**不占用桌位**，因此与 `reservations` 没有外键关系。`attendance_records` 与预约状态是有意的受控冗余；`risk_profiles` 是有意的反规范化缓存。
+
+## Time model
+
+数据库里的 `start_at` / `end_at` 是没有时区后缀的 UTC ISO 文本，精确到分钟。营业时段用**餐厅本地时钟**表达（周几 + 从午夜起的分钟数），所以每家餐厅带一个 `utc_offset_min`（演示数据为 480，即 UTC+8），服务端用它把 UTC 换算成餐厅时钟再判断营业时段。
+
+不用 IANA 时区名，是因为 Windows 上的 Python 标准库 `zoneinfo` 没有可用时区库，引入 `tzdata` 会破坏「无第三方依赖」。代价是不支持夏令时——本项目面向固定时区的本地演示，这个取舍写在 `README.md` 的限制里。跨午夜的营业时段（例如 22:00–02:00）不支持：`close_min` 必须大于 `open_min`，且一次预约必须落在同一个本地日期内。
 
 ## Concurrency and consistency
 
-预约写入先执行 `BEGIN IMMEDIATE` 获取 SQLite 写事务，再通过数据库触发器检查容量和重叠，最后提交。SQLite 串行化写者，其他写者等待最多 15 秒。区间使用 `[start_at,end_at)`，因此前一预约结束时可以立刻开始下一预约。状态取消释放桌位；已完成历史保留占用，避免历史重复插入。外键、CHECK、唯一约束和触发器构成第二层防线。
+预约写入先执行 `BEGIN IMMEDIATE` 获取 SQLite 写事务，再在应用层检查容量与重叠，最后由数据库触发器兜底。SQLite 串行化写者，其他写者等待最多 15 秒。区间使用 `[start_at,end_at)`，因此前一预约结束时可以立刻开始下一预约。状态取消释放桌位；已完成历史保留占用。
 
-出席状态的更新、attendance 记录、风险缓存刷新在一个事务中执行，失败自动回滚。允许取消开始前的预约；到店只能在开始后记录；爽约只能在结束后记录。经理只能操作自己所属餐厅的预约与餐桌；同店多名经理共享同一权限。顾客只能读取自己的预约。
+触发器有四个：插入时的容量与重叠，以及 **UPDATE 时**的容量与重叠。后者是改期功能的前提——只拦截 INSERT 的话，`UPDATE start_at` 会绕过全部约束。改期在一个 `BEGIN IMMEDIATE` 事务里完成；失败回滚，不会留下半改状态。
 
-**数据库触发器约束 INSERT；当前应用不提供改期、修改桌位和直接更新容量的接口。将来添加这些接口需要同等 UPDATE 触发器和事务验证。**
+出席状态的更新、attendance 记录、风险缓存刷新在一个事务中执行。允许取消开始前的预约；到店只能在开始后记录；爽约只能在结束后记录。经理只能操作自己所属餐厅的预约与餐桌；同店多名经理共享同一权限。顾客只能读取自己的预约。
 
 ## Manager workspace
 
-经理登录后直接进入工作台，不显示 Discover、餐厅卡片、可用餐桌展开或顾客预约台账；顾客界面保持原样。工作台一次 `GET /api/dashboard` 取得指标、餐厅摘要、同店经理和餐桌清单，再按「时间范围 / 状态 / 餐桌」拉取预约列表。三个筛选都下推为 SQL 谓词（而非取回 200 行后在前端过滤），因此历史记录不会被「最新 200 条」挤掉；`scope=all` 用 `(start_at<now) ASC` 把未来预约排在前面，未来按升序、历史按降序。新增餐桌是工作台唯一的写入入口，餐厅由会话决定，前端不再传 `restaurant_id`。
+经理登录后直接进入 **Today**，一屏给出「这个班现在要做什么」：
 
-## No-show risk
+- **KPI 条**：今日预订数、预期人数、占座率（已订人数 / 在用餐桌席位数）、待处理数。`/api/dashboard` 的 `today` 段一次算好。
+- **待办清单**（`/api/actions`）：服务端把五类信号按紧急度排序后下发，每条带「事实 + 建议 + 一个动作」：迟到未到（`start_at + 15min` 仍 `booked`）、已结束未记结果（`end_at` 已过仍 `booked`）、一小时内开始、需提前确认的顾客、大桌或有备注。阈值是常量（`LATE_GRACE_MIN`、`IMMINENT_MIN`），便于测试。
+- **桌台时间轴**（`/api/timeline?date=`）：每桌一行，横轴是营业时段，预订块按餐厅时钟定位；块外圈小于 15 分钟交接的标斜纹（`tight`），落在营业时段外的用虚线弱化并标注。冲突检测保留为防御（数据异常时才会出现）。
+- **台账**（`/api/reservations`）：按天分组，行内给顾客徽标（需提前确认 / 常客 / 首访 / 爽约比），筛选下推为 SQL，`total` 与 `LIMIT` 分开返回，不再静默截断。
+- **设置**：桌台改容量、停用/启用（有未来预约时拒绝），候补列表与「通知」。
+- **洞察**：近 30 天预订/爽约趋势（原生 SVG）、来源构成、人数段爽约率，以及判定口径说明。
 
-最近 20 次已完成预约（attended/no_show），按 UTC 开始时间及主键倒序。取消与尚未结束的 booked 不计入分母。已完成次数至少 3 次，且爽约比例 >=30% 时标记为高风险。这是可解释的课程规则，不是训练出的预测模型；不使用其比例推断个体到店概率。
+状态操作由时间窗决定，前端不再自己拼按钮：未开始 → 取消；已开始未结束 → 到店；已结束 → 到店 / 爽约。提交后该行锁定为结果。这修掉了旧版「结束后同时出现 Attended 与 No-show」的问题。
 
-经理统计自己餐厅未来 booked 中不重复顾客的标记人数与比例，也提供预约总量、订位人数、涉及标记顾客的预约数量。所有经理指标都以 `users.restaurant_id` 为范围，同店经理看到相同数字。跨店历史与个体风险档案不返回经理界面。样本较小时仍有群体反推风险，生产系统应设置最小聚合人数。前端展示人数是已预约席位数，不是概率预测。
+## Guest history and no-show signal
 
-风险规则不依赖日历滚动窗口，因此仅终态变化时刷新即可。若改为过去 90 天规则，需要定时失效/重建。演示不包含智能排队预测；空闲时段查询承担当前可用性功能。
+规则：某顾客在**该餐厅**最近 20 次已完成预约（attended/no_show）中，完成次数 ≥ 3 且爽约比例 ≥ 30% 时标记为「需提前确认」。取消与尚未结束的 booked 不计入分母。
+
+**按餐厅而不是跨店计算**是有意的：经理必须能用自己看得见的证据解释一个徽标，跨店聚合会让「本店的行家」变成无法申辩的标签，也会把别家店的经营数据泄露给这家店。`store_stats()` 用窗口函数（`ROW_NUMBER() OVER (PARTITION BY user_id ...)`）取每人的最近 20 条，一次查询覆盖整页。
+
+`risk_profiles` 仍是全站级缓存（`refresh_risk()` 在终态变更时刷新），只用于顾客查看自己的记录（`/api/me/records`）；经理端不读它。措辞上避免「flag / risky」，统一为「Needs confirmation」，并在详情抽屉里给出样本量。
+
+这是可解释的课程规则，不是训练出的预测模型；不使用人口学特征，不做自动拒单，不跨店共享。
+
+## Customer journey
+
+搜索 → 餐厅详情（营业时间、地址、电话、人均、可订时段）→ 选时段 → **确认步骤**（时间、桌号、人数、备注、政策）→ 提交。查询结果卡片不再直接下单——旧版点一下桌号就写库，误触即订。
+
+没有空位时给出邻近时段，并提供「有空位通知我」：写入 `waitlist_requests`，**不锁位**，返回文案明确写「This does not hold a table」。经理在设置页可以把请求标记为已通知。
+
+「我的预订」按 Upcoming / Past 分卡，支持取消（二次确认）、加备注、下载 `.ics`；页脚显示顾客自己的到店记录与判定口径——被评估的人应该能看到同一份数据。
+
+## Accessibility and constraints
+
+页面用 `role="status"` 播报状态，字段错误用 `role="alert"` 并就近显示；表格有 `caption` 与 `th[scope]`，窄屏用 `stack-mobile` 堆成卡片；`*:focus-visible` 有可见描边；指针目标 ≥ 40px 高。零第三方依赖：没有框架、图标库、图表库或 CDN 请求，时间轴和折线图都是手写 DOM/SVG。
 
 ## Indexes and sample queries
 
@@ -46,39 +80,41 @@ SELECT * FROM reservations WHERE user_id = 1 ORDER BY start_at DESC LIMIT 20;
 SELECT r.* FROM reservations r JOIN dining_tables t ON t.id = r.table_id
 WHERE t.restaurant_id = ? ORDER BY r.start_at DESC LIMIT 200;
 
--- Co-managers of a restaurant; idx_restaurant_managers supports this lookup.
-SELECT name FROM users WHERE restaurant_id = ? ORDER BY name;
+-- Today's timeline for one venue (idx_reservation_window on start_at,status).
+SELECT r.*, t.label FROM reservations r JOIN dining_tables t ON t.id = r.table_id
+WHERE t.restaurant_id = ? AND r.status <> 'cancelled'
+  AND r.start_at < ? AND r.end_at > ? ORDER BY r.start_at;
 
--- Manager workspace: upcoming bookings of one restaurant, soonest first.
-SELECT r.* FROM reservations r JOIN dining_tables t ON t.id = r.table_id
-WHERE t.restaurant_id = ? AND r.start_at >= ? AND r.status = ?
-ORDER BY r.start_at LIMIT 200;
+-- Per-guest outcome counts for one venue, most recent 20 each (SQLite window function).
+SELECT user_id, COUNT(*) completed, SUM(no_show) no_shows FROM (
+  SELECT h.user_id, (h.status='no_show') no_show,
+         ROW_NUMBER() OVER (PARTITION BY h.user_id ORDER BY h.start_at DESC, h.id DESC) rn
+  FROM reservations h JOIN dining_tables ht ON ht.id = h.table_id
+  WHERE ht.restaurant_id = ? AND h.status IN ('attended','no_show')
+) WHERE rn <= 20 GROUP BY user_id;
 
 -- A table's overlapping active allocations; parameters are UTC.
 SELECT id FROM reservations
 WHERE table_id = ? AND status IN ('booked','attended','no_show')
   AND start_at < ? AND end_at > ?;
 
--- Recompute recent completed outcomes; cancellations excluded.
-SELECT COUNT(*) completed, SUM(status='no_show') no_shows
-FROM (SELECT status FROM reservations WHERE user_id = ?
-  AND status IN ('attended','no_show')
-  ORDER BY start_at DESC,id DESC LIMIT 20);
-
--- Cached query, primary-key lookup.
-SELECT completed,no_shows,flagged FROM risk_profiles WHERE user_id = ?;
+-- Is a requested slot inside a service period? (venue clock, weekday 0=Monday)
+SELECT * FROM service_periods
+WHERE restaurant_id = ? AND weekday = ? AND open_min <= ? AND close_min >= ?;
 ```
 
 组合索引可缩小候选范围，但重叠查询的两个范围条件不能同时完整利用 B-tree，应在真实数据分布下用 EXPLAIN QUERY PLAN 和基准测量确认收益。
 
 ## Security and scope
 
-PBKDF2-SHA256（200000 次、随机盐）、随机会话令牌、8 小时过期、HttpOnly/SameSite Cookie、写接口自定义头（且不启用 CORS）、参数化 SQL、基于角色和资源归属的权限检查。经理的餐厅归属在登录时写入会话，之后每个经理接口都按该 `restaurant_id` 过滤并要求资源归属一致；改绑餐厅后需要重新登录才会生效。经理读取其他餐厅的可用桌、预约或指标一律返回 403。页面用 textContent 渲染动态字符串。
+PBKDF2-SHA256（200000 次、随机盐）、随机会话令牌、8 小时过期、HttpOnly/SameSite Cookie、写接口自定义头（且不启用 CORS）、参数化 SQL、基于角色和资源归属的权限检查。
 
-这是本地教学实现：内存会话只适用于单进程，过期条目尚无后台清理；无公开注册、密码重置、登录限速、支付、通知、评价或餐厅营业日历；不代表生产安全审计。标准库 WSGI server 仅监听 localhost。实际部署应使用生产服务、TLS、持久会话和限速。演示账号预置，避免自助注册与越权升级。
+`PATCH` 也走同一套校验：`/api/tables/{id}` 与 `/api/reservations/{id}` 都要求会话中的餐厅/用户与资源归属一致；顾客只能改自己的备注，经理只能改自己餐厅的桌台。改期的权限判定对顾客（本人）与经理（本店）分别检查。
 
-SQLite 适合可复现课堂演示，写吞吐受单写者模型限制。扩展到 PostgreSQL 时应考虑排他区间约束及数据库事务重试。
+这是本地教学实现：内存会话只适用于单进程；无公开注册、密码重置、登录限速、支付、通知发送（短信/邮件）、评价与餐厅营业日历管理界面。标准库 WSGI server 仅监听 localhost。实际部署应使用生产服务、TLS、持久会话和限速。
+
+SQLite 适合可复现课堂演示，写吞吐受单写者模型限制。扩展到 PostgreSQL 时应考虑排他区间约束、`tstzrange` 与数据库事务重试。
 
 ## References
 
-Python documentation: sqlite3, wsgiref, hashlib, unittest. SQLite documentation: transactions, WAL, CREATE TRIGGER, EXPLAIN QUERY PLAN. Implementation uses standard APIs; no external application code or datasets are incorporated. Bibliographic references in the team form have not been independently verified.
+Python documentation: sqlite3（含窗口函数）、wsgiref、hashlib、unittest。SQLite documentation: transactions、WAL、CREATE TRIGGER、EXPLAIN QUERY PLAN、window functions。实现只使用标准库；前端无任何外部资源。调研依据见 [`docs/ux-research.md`](docs/ux-research.md)，改动项见 [`docs/ux-revision-plan.md`](docs/ux-revision-plan.md)。
