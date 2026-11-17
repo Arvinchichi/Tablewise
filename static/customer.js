@@ -320,8 +320,10 @@
 
     async function refresh() {
       const mine = ++token;
-      TW.clear(list).append(TW.skeleton(4));
-      count.textContent = '';
+      /* The cards already on screen stay there until the new ones are ready; only a
+         first load, when there is nothing to keep, shows a skeleton. */
+      if (!list.firstChild) TW.clear(list).append(TW.skeleton(4));
+      const finish = TW.busyLater(list);
       let venues;
       let map;
       try {
@@ -332,26 +334,29 @@
         venues = (results[0].restaurants || []).slice();
         map = results[1];
       } catch (error) {
+        finish();
         if (mine !== token) return;
         TW.clear(list).append(TW.emptyState('Could not load restaurants', errorText(error, 'Please try again.'),
           TW.button('Try again', 'btn btn-primary', refresh)));
         return;
       }
+      finish();
       if (mine !== token) return;
 
       venues.sort((a, b) => availabilityScore(map && map[a.id]) - availabilityScore(map && map[b.id]));
 
-      TW.clear(list);
+      const stage = TW.el('div');
       if (!venues.length) {
         count.textContent = '';
         const detail = find.q
           ? 'Nothing matched "' + find.q + '". Try a cuisine or an area instead.'
           : 'No restaurants are listed yet.';
-        list.append(TW.emptyState('No restaurants match', detail, TW.button('Clear filters', 'btn btn-quiet', clearFilters)));
-        return;
+        stage.append(TW.emptyState('No restaurants match', detail, TW.button('Clear filters', 'btn btn-quiet', clearFilters)));
+      } else {
+        count.textContent = venues.length + (venues.length === 1 ? ' restaurant' : ' restaurants') + ' on ' + dateLabel(find.date);
+        venues.forEach((venue) => stage.append(venueCard(venue, map && map[venue.id], find.period)));
       }
-      count.textContent = venues.length + (venues.length === 1 ? ' restaurant' : ' restaurants') + ' on ' + dateLabel(find.date);
-      venues.forEach((venue) => list.append(venueCard(venue, map && map[venue.id], find.period)));
+      TW.swap(list, stage);
     }
 
     refresh();
@@ -686,6 +691,8 @@
       const actions = TW.el('div', null, 'venue-actions');
       TW.append(panel, strip, empty, actions);
       slotHost.append(panel);
+      /* The times currently in the strip, so a pick does not rebuild them. */
+      let shown = null;
       state.paint = paintSlots;
       paintSlots();
 
@@ -729,8 +736,9 @@
       }
 
       function paintSlots() {
-        TW.clear(strip);
         if (!state.slots.length) {
+          shown = null;
+          TW.clear(strip);
           empty.hidden = false;
           empty.textContent = dayHasService()
             ? 'No tables left on ' + dateLabel(state.date) + ' for ' + guests(state.party) + '.'
@@ -749,16 +757,25 @@
         } else {
           empty.hidden = true;
         }
-        list.forEach((slot) => {
-          const chip = TW.button(slot.label, 'chip slot-chip', () => {
-            state.selected = slot.start_at;
-            state.selectedLabel = slot.label;
-            paintSlots();
+        /* Rebuild the strip only when the times themselves changed. Picking a time
+           is a pressed-state change: the chip under the guest's finger stays. */
+        const key = list.map((slot) => slot.start_at).join('|');
+        if (key !== shown) {
+          shown = key;
+          TW.clear(strip);
+          strip.setAttribute('aria-label', 'Available times on ' + dateLabel(state.date));
+          list.forEach((slot) => {
+            const chip = TW.button(slot.label, 'chip slot-chip', () => {
+              state.selected = slot.start_at;
+              state.selectedLabel = slot.label;
+              paintSlots();
+            });
+            chip.append(TW.el('span', serviceOf(slot.label), 'slot-service'));
+            strip.append(chip);
           });
-          const on = slot.start_at === state.selected;
-          chip.setAttribute('aria-pressed', on ? 'true' : 'false');
-          chip.append(TW.el('span', serviceOf(slot.label), 'slot-service'));
-          strip.append(chip);
+        }
+        Array.prototype.forEach.call(strip.children, (chip, index) => {
+          chip.setAttribute('aria-pressed', list[index] && list[index].start_at === state.selected ? 'true' : 'false');
         });
         paintActions();
       }
@@ -799,7 +816,10 @@
 
     async function checkAvailability() {
       const start = state.selected;
-      TW.clear(results).append(TW.skeleton(4));
+      /* Keep the previous answer on screen while the next one is on its way; a
+         skeleton only when there is nothing to keep. */
+      if (!results.firstChild) TW.clear(results).append(TW.skeleton(4));
+      const finish = TW.busyLater(results);
       let data;
       try {
         data = await TW.api('availability?restaurant_id=' + state.id
@@ -808,42 +828,70 @@
           + '&party_size=' + state.party
           + '&nearby=1');
       } catch (error) {
+        finish();
         TW.clear(results).append(TW.emptyState('Could not check availability', errorText(error, 'Please try again.'),
           TW.button('Try again', 'btn btn-primary', checkAvailability)));
         return;
       }
+      finish();
       renderResults(data);
       results.focus();
     }
 
+    /* Rebuilding the panel is reserved for the first paint and for a venue whose
+       sitting lengths changed; everything else only repaints the times. */
+    let panelBuilt = false;
+    let panelDurations = '';
+    let headBuilt = false;
+    let detailToken = 0;
+
     async function loadDetail() {
-      TW.clear(slotHost).append(TW.skeleton(3));
-      TW.clear(results);
+      const mine = ++detailToken;
       const detail = await TW.api('restaurants/' + state.id
         + '?date=' + encodeURIComponent(state.date)
         + '&party_size=' + state.party
         + (state.duration ? '&duration=' + state.duration : ''));
+      if (mine !== detailToken) return;   // a newer choice already won
+      applyDetail(detail);
+    }
+
+    function applyDetail(detail) {
+      const durations = (detail.durations && detail.durations.length ? detail.durations : []).slice();
+      const duration = detail.duration || state.duration || FALLBACK_SITTING;
       state.restaurant = detail.restaurant || {};
       state.periods = detail.service_periods || [];
       state.slots = detail.slots || [];
-      state.durations = detail.durations && detail.durations.length ? detail.durations : [];
-      if (detail.duration) state.duration = detail.duration;
-      if (!state.durations.length) state.durations = [state.duration || FALLBACK_SITTING];
+      state.durations = durations.length ? durations : [duration];
+      state.duration = duration;
       state.selected = null;
       state.selectedLabel = null;
-      renderHead();
-      renderSlots();
+      const signature = state.durations.join(',');
+      if (!headBuilt) {
+        renderHead();   // opening hours do not depend on the date or the party
+        headBuilt = true;
+      }
+      if (!panelBuilt || signature !== panelDurations) {
+        renderSlots();
+        panelBuilt = true;
+        panelDurations = signature;
+      } else {
+        state.paint();
+      }
+      TW.clear(results);   // the last availability answer was for the old inputs
     }
 
     async function refreshDetail() {
+      const finish = TW.busyLater(slotHost);
       try {
         await loadDetail();
       } catch (error) {
-        TW.clear(slotHost).append(TW.emptyState('Could not load this restaurant', errorText(error, 'Please try again.'),
-          TW.button('Try again', 'btn btn-primary', refreshDetail)));
+        TW.notify(errorText(error, 'Could not load this restaurant'), 'error');
+      } finally {
+        finish();
       }
     }
 
+    TW.clear(slotHost).append(TW.skeleton(3));
     try {
       await loadDetail();
     } catch (error) {
@@ -1023,7 +1071,7 @@
         try {
           await TW.api('reservations/' + booking.id, { note: input.value.trim() }, 'PATCH');
           TW.notify('Note saved', 'ok');
-          await TW.render();
+          await TW.refresh();
         } catch (error) {
           TW.fieldError(input, errorText(error, 'Could not save that note'));
           save.disabled = false;
@@ -1041,7 +1089,7 @@
         await TW.api('status', { id: booking.id, status: 'cancelled' }, 'POST');
         forgetSummary();
         TW.notify('Booking cancelled', 'ok');
-        await TW.render();
+        await TW.refresh();
       } catch (error) {
         TW.notify(errorText(error, 'Could not cancel that booking'), 'error');
       }
@@ -1105,7 +1153,7 @@
           }, 'POST');
           TW.closeLayer();
           TW.notify('Booking moved to ' + chosen.label, 'ok');
-          TW.render();
+          TW.refresh();
         } catch (error) {
           TW.fieldError(slots, errorText(error, 'Could not move this booking'));
           confirm.disabled = false;
