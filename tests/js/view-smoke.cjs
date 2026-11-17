@@ -88,8 +88,9 @@ const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
     { role: 'manager', email: 'manager@demo.test', route: 'insight', must: ['How a guest is marked'] },
     { role: 'manager', email: 'manager@demo.test', route: 'settings', must: ['Dining tables', 'Waiting list'] },
     { role: 'manager', email: 'manager@demo.test', route: 'brief', must: ['PRE-SHIFT BRIEF'] },
-    { role: 'customer', email: 'customer@demo.test', route: 'discover', must: [] },
-    { role: 'customer', email: 'customer@demo.test', route: 'mine', must: [] }
+    { role: 'customer', email: 'customer@demo.test', route: 'discover', must: ['Next table'] },
+    { role: 'customer', email: 'customer@demo.test', route: 'venue/1', must: ['Jade & Juniper'] },
+    { role: 'customer', email: 'customer@demo.test', route: 'mine', must: ['Upcoming', 'Your record'] }
   ];
 
   for (const check of checks) {
@@ -100,9 +101,45 @@ const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
     sandbox.window.TW.state.user = user;
     try {
       const view = await sandbox.window.TW.render();
-      const text = document.getElementById('view').textContent;
+      // Views kick off follow-up requests after the first paint; give them a moment.
+      let text = document.getElementById('view').textContent;
+      for (let tries = 0; tries < 40 && text.length < 400; tries++) {
+        await tick(50);
+        text = document.getElementById('view').textContent;
+      }
       for (const expected of check.must) {
         if (!text.includes(expected)) failures.push(check.role + '/' + check.route + ': missing text ' + JSON.stringify(expected));
+      }
+      if (check.route.startsWith('venue/')) {
+        // D15: choosing a slot and a table must open a confirmation step, never book.
+        const node = document.getElementById('view');
+        const chip = collect(node, (item) => item.tagName === 'BUTTON' && (item.className || '').includes('slot-chip'))[0];
+        if (!chip) {
+          failures.push('venue: no time chip to pick');
+        } else {
+          chip.dispatch('click');
+          await tick(50);
+          if (!clickByText(node, 'Check availability')) failures.push('venue: no Check availability button');
+          let cards = [];
+          for (let tries = 0; tries < 40 && !cards.length; tries++) {
+            await tick(50);
+            cards = collect(node, (item) => (item.className || '').includes('table-card'));
+          }
+          if (!cards.length) {
+            const status = document.getElementById('status').textContent;
+            failures.push('venue: availability returned no table cards (status: ' + status + ') tail: '
+              + node.textContent.slice(-240).replace(/\s+/g, ' '));
+          } else {
+            const before = (await raw('/api/reservations', { headers: { Cookie: cookie } }).then((r) => r.json())).total;
+            cards[0].dispatch('click');
+            for (let tries = 0; tries < 40 && document.getElementById('layer').hidden; tries++) await tick(25);
+            const sheet = document.getElementById('layer').textContent;
+            if (!sheet.includes('Confirm booking')) failures.push('venue: table card did not open a confirmation step');
+            const after = (await raw('/api/reservations', { headers: { Cookie: cookie } }).then((r) => r.json())).total;
+            if (after !== before) failures.push('venue: opening the confirmation step already created a booking');
+            else console.log('ok   venue/confirm step (no booking written)');
+          }
+        }
       }
       if (check.route === 'today') {
         const blocks = collect(document.getElementById('view'), (node) => (node.className || '').includes('tl-block'));

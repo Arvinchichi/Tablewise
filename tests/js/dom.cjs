@@ -22,6 +22,7 @@ class Element {
     this.parentNode = null;
     this.doc = doc;
     this.id = '';
+    this.dataset = {};
     this.hidden = false;
     this.title = '';
     this.value = '';
@@ -35,6 +36,23 @@ class Element {
 
   get firstChild() { return this.children[0] || null; }
   get lastChild() { return this.children[this.children.length - 1] || null; }
+
+  get classList() {
+    const self = this;
+    const names = () => (self.className || '').split(/\s+/).filter(Boolean);
+    const write = (list) => { self.className = list.join(' '); };
+    return {
+      add(...values) { const list = names(); values.forEach((value) => { if (!list.includes(value)) list.push(value); }); write(list); },
+      remove(...values) { write(names().filter((name) => !values.includes(name))); },
+      toggle(value, force) {
+        const has = names().includes(value);
+        const on = force === undefined ? !has : !!force;
+        if (on) this.add(value); else this.remove(value);
+        return on;
+      },
+      contains(value) { return names().includes(value); }
+    };
+  }
 
   appendChild(node) {
     if (node.parentNode) node.parentNode.removeChild(node);
@@ -94,8 +112,22 @@ class Element {
     return null;
   }
 
-  querySelectorAll() { return []; }
-  querySelector() { return null; }
+  querySelectorAll(selector) {
+    const matches = selector.startsWith('.')
+      ? (node) => (node.className || '').split(/\s+/).includes(selector.slice(1))
+      : (node) => node.tagName === selector.toUpperCase();
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.children || []) {
+        if (child.nodeType === 1 && matches(child)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 
   set textContent(value) {
     this.children = [];
@@ -122,6 +154,7 @@ function createDocument() {
       return node;
     }
   };
+  doc.body = new Element('body', doc);
   return doc;
 }
 
