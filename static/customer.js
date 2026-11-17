@@ -1035,19 +1035,76 @@
     }
 
     async function reschedule(booking) {
-      try {
-        const found = await TW.api('restaurants?q=' + encodeURIComponent(booking.restaurant));
-        const venues = found.restaurants || [];
-        const match = venues.filter((venue) => venue.name === booking.restaurant)[0] || venues[0];
-        if (!match) {
-          TW.notify('That restaurant is no longer listed', 'error');
-          return;
-        }
-        TW.notify('Choose a new time and book it. Your current table stays booked until you cancel it.', 'ok');
-        TW.go('#/venue/' + match.id + '?party=' + booking.party_size + '&date=' + TW.isoLocal(TW.asDate(booking.start_at)));
-      } catch (error) {
-        TW.notify(errorText(error, 'Could not open the restaurant page'), 'error');
+      if (!booking.restaurant_id) {
+        TW.notify('This booking cannot be moved online', 'error');
+        return;
       }
+      const duration = Math.round((TW.asDate(booking.end_at) - TW.asDate(booking.start_at)) / 60000);
+      const body = TW.el('div', null, 'stack');
+      const dateInput = TW.el('input', null, null, {
+        id: 'reschedule-date', type: 'date', value: TW.isoLocal(TW.asDate(booking.start_at))
+      });
+      const partyInput = TW.el('input', null, null, {
+        id: 'reschedule-party', type: 'number', min: '1', max: '20', value: String(booking.party_size)
+      });
+      const slots = TW.el('div', null, 'chip-group', { id: 'reschedule-slots', role: 'group', 'aria-label': 'Available times' });
+      const hint = TW.el('p', 'Checking availability…', 'muted');
+      const confirm = TW.button('Move my booking', 'btn btn-primary');
+      confirm.disabled = true;
+      let chosen = null;
+
+      async function load() {
+        TW.clear(slots);
+        chosen = null;
+        confirm.disabled = true;
+        hint.textContent = 'Checking availability…';
+        try {
+          const data = await TW.api('restaurants/' + booking.restaurant_id + '?date=' + dateInput.value
+            + '&party_size=' + partyInput.value + '&slot_limit=12');
+          const options = data.slots || [];
+          if (!options.length) {
+            hint.textContent = 'No table that day. Try another date.';
+            return;
+          }
+          hint.textContent = 'Pick a new time. The table you hold now is released when you confirm.';
+          options.forEach((slot) => {
+            const chip = TW.button(slot.label, 'chip', () => {
+              chosen = slot;
+              Array.from(slots.children).forEach((node) => node.setAttribute('aria-pressed', node === chip ? 'true' : 'false'));
+              confirm.disabled = false;
+            });
+            chip.setAttribute('aria-pressed', 'false');
+            slots.append(chip);
+          });
+        } catch (error) {
+          hint.textContent = errorText(error, 'Could not load times');
+        }
+      }
+
+      dateInput.addEventListener('change', load);
+      partyInput.addEventListener('change', load);
+      confirm.addEventListener('click', async () => {
+        if (!chosen) return;
+        confirm.disabled = true;
+        try {
+          await TW.api('reservations/' + booking.id + '/reschedule', {
+            start_at: chosen.start_at, duration: duration, party_size: Number(partyInput.value)
+          }, 'POST');
+          TW.closeLayer();
+          TW.notify('Booking moved to ' + chosen.label, 'ok');
+          TW.render();
+        } catch (error) {
+          TW.fieldError(slots, errorText(error, 'Could not move this booking'));
+          confirm.disabled = false;
+        }
+      });
+
+      TW.append(body,
+        TW.field('New date', dateInput),
+        TW.field('Guests', partyInput),
+        hint, slots, confirm);
+      TW.drawer('Move this booking', body);
+      await load();
     }
 
     function recordPanel(data) {
@@ -1067,8 +1124,22 @@
       const rule = data.rule || {};
       const window = rule.completed_window || 20;
       const minimum = rule.min_samples || 3;
-      panel.append(TW.el('p', 'Based on your last ' + window + ' completed bookings. Fewer than ' + minimum
-        + ' is not judged. Cancellations are not counted.', 'muted'));
+      panel.append(TW.el('p', 'Counted separately at each restaurant, using its most recent ' + window
+        + ' completed bookings. Fewer than ' + minimum + ' is not judged. Cancellations are not counted.', 'muted'));
+
+      const venues = data.venues || [];
+      if (venues.length) {
+        const list = TW.el('ul', null, 'plain record-venues');
+        venues.forEach((venue) => {
+          const line = TW.el('li');
+          TW.append(line,
+            TW.el('strong', venue.name),
+            TW.el('span', venue.no_shows + ' no-show in ' + venue.completed + ' completed booking'
+              + (venue.completed === 1 ? '' : 's'), 'muted'));
+          list.append(line);
+        });
+        panel.append(list);
+      }
 
       const history = (data.history || []).slice(0, 10);
       if (!history.length) {
@@ -1105,7 +1176,7 @@
   /* ------------------------------------------------------------------- routing */
 
   TW.navs.customer = [
-    { route: 'discover', label: 'Find a table' },
+    { route: 'discover', label: 'Find a table', match: ['venue'] },
     { route: 'mine', label: 'My bookings' }
   ];
   TW.views.customer = {

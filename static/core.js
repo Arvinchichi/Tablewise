@@ -234,7 +234,8 @@
     for (const item of items) {
       const link = el('a', item.label, 'nav-link');
       link.href = '#/' + item.route;
-      if (item.route === active) link.setAttribute('aria-current', 'page');
+      const matches = item.route === active || (item.match || []).includes(active);
+      if (matches) link.setAttribute('aria-current', 'page');
       nav.append(link);
     }
   }
