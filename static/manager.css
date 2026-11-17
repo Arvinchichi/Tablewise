@@ -1,1 +1,102 @@
-/* Manager-only presentation: shift summary, table timeline, to-do list. */
+/* Manager-only presentation: shift summary, table timeline, to-do list, insight chart. */
+
+/* ------------------------------------------------------------ shift summary */
+
+.kpis {
+  display: grid; gap: 12px; margin-bottom: var(--gap);
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+.kpi {
+  background: var(--card); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  border-radius: var(--radius); padding: 12px 14px; display: flex; flex-direction: column; gap: 2px;
+}
+.kpi-label { font-size: 12px; letter-spacing: .6px; text-transform: uppercase; color: var(--muted); }
+.kpi-value { font-size: 26px; font-family: var(--serif); line-height: 1.1; }
+.kpi-hint { font-size: 12px; color: var(--muted); }
+
+/* ---------------------------------------------------------------- to-do list */
+
+.todos { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.todo {
+  display: grid; grid-template-columns: 84px minmax(0, 1fr) auto; align-items: center; gap: 12px;
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--paper);
+}
+.todo-fact { margin: 0; font-weight: 600; }
+.todo-advice { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+.todo > .badge { justify-self: start; }
+
+/* ------------------------------------------------------------------ timeline */
+
+.timeline { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); }
+.tl-head, .tl-row { display: grid; grid-template-columns: 96px minmax(560px, 1fr); align-items: center; }
+.tl-head { border-bottom: 1px solid var(--line); padding: 6px 0; }
+.tl-name {
+  position: sticky; left: 0; z-index: 2; background: var(--card);
+  padding: 6px 12px; font-size: 12px; color: var(--muted); border-right: 1px solid var(--line-soft);
+}
+.tl-scale { position: relative; height: 22px; margin: 0 16px; }
+.tl-tick {
+  position: absolute; top: 0; transform: translateX(-50%);
+  font-size: 11px; color: var(--muted); white-space: nowrap;
+}
+.tl-row { border-bottom: 1px solid var(--line-soft); }
+.tl-row:last-child { border-bottom: 0; }
+.tl-track {
+  position: relative; height: 38px; margin: 0 16px;
+  background-image: repeating-linear-gradient(to right, var(--line-soft) 0 1px, transparent 1px 100%);
+  background-size: 8.333% 100%;
+  border-left: 1px solid var(--line-soft);
+}
+.tl-free { position: absolute; left: 8px; top: 11px; font-size: 11px; color: var(--muted); }
+.tl-block {
+  position: absolute; top: 4px; bottom: 4px; border-radius: 6px; overflow: hidden;
+  font: inherit; font-size: 11px; line-height: 1.3; text-align: left; padding: 3px 6px;
+  border: 1px solid transparent; cursor: pointer; white-space: nowrap; text-overflow: ellipsis;
+}
+.tl-block > span { pointer-events: none; }
+.tl-booked { background: #dce8d8; border-color: #a8bfa3; color: #24402f; }
+.tl-attended { background: #cfdcd0; border-color: #93ab95; color: #24402f; }
+.tl-no_show { background: var(--danger-soft); border-color: #d9a79c; color: var(--danger); }
+.tl-block:hover { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tl-tight {
+  background-image: repeating-linear-gradient(135deg, rgba(122, 92, 21, .18) 0 6px, transparent 6px 12px);
+  border-color: var(--warn);
+}
+.tl-outside { opacity: .55; border-style: dashed; }
+
+/* -------------------------------------------------------------- detail sheet */
+
+.detail-guest { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.detail-guest h3 { margin: 0; }
+.facts { display: grid; grid-template-columns: 92px 1fr; gap: 6px 12px; margin: 14px 0; font-size: 14px; }
+.facts dt { color: var(--muted); font-size: 13px; }
+.facts dd { margin: 0; }
+.plain { list-style: none; margin: 0 0 14px; padding: 0; }
+.plain li { padding: 6px 0; border-bottom: 1px solid var(--line-soft); font-size: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.plain li:last-child { border-bottom: 0; }
+
+/* ------------------------------------------------------------------- ledger */
+
+.filters { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-bottom: var(--gap); }
+.filters .field { min-width: 160px; }
+.group-cell {
+  background: var(--accent-soft); color: var(--accent); font-size: 12px;
+  letter-spacing: .6px; text-transform: uppercase; padding: 8px 14px;
+}
+
+/* ---------------------------------------------------------------- settings */
+
+.seat-input { width: 76px; min-height: 34px; padding: 4px 8px; }
+
+/* ------------------------------------------------------------------- chart */
+
+.chart { width: 100%; height: auto; }
+.chart-bookings { fill: none; stroke: var(--accent); stroke-width: 2; }
+.chart-noshows { fill: none; stroke: var(--danger); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.chart-caption { font-size: 11px; fill: var(--muted); }
+
+@media (max-width: 760px) {
+  .todo { grid-template-columns: 1fr; }
+  .facts { grid-template-columns: 1fr; }
+  .facts dt { margin-top: 8px; }
+}

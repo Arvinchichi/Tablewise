@@ -145,7 +145,7 @@
     if (sameDay(when, today)) return 'Today';
     if (sameDay(when, tomorrow)) return 'Tomorrow';
     if (sameDay(when, yesterday)) return 'Yesterday';
-    return when.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+    return when.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
   }
 
   function stamp(iso) {
