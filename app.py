@@ -1,4 +1,4 @@
-"""TableWise: dependency-free WSGI application. All stored timestamps are UTC."""
+﻿"""TableWise: dependency-free WSGI application. All stored timestamps are UTC."""
 import datetime as dt
 import hashlib
 import hmac
@@ -200,12 +200,6 @@ def interval(data):
         raise APIError(400, 'Invalid booking details')
 
 
-def local_date_arg(data):
-    try:
-        return dt.date.fromisoformat(str(data.get('date') or local_date_default()))
-    except ValueError:
-        raise APIError(400, 'Invalid date')
-
 
 def local_date_default():
     return now().date().isoformat()
@@ -281,7 +275,7 @@ def dispatched_action(row, kind, fact, advice, label, status):
             'action': {'label': label, 'status': status}}
 
 
-def build_actions(db, restaurant, rows):
+def build_actions(rows):
     """Ordered to-do list for the current shift, computed from reservation rows."""
     stamp = now()
     late, unresolved, imminent, flagged, large = [], [], [], [], []
@@ -605,7 +599,7 @@ def dispatch(path, method, data, user, db):
         day_end = to_utc(dt.datetime.combine(today + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
         rows = shape_rows(db, db.execute(RESERVATION_SELECT + 'WHERE t.restaurant_id=? AND r.start_at<? AND r.end_at>? ORDER BY r.start_at',
                                          (restaurant, day_end, day_start)), restaurant)
-        return {'date': today.isoformat(), 'actions': build_actions(db, restaurant, rows)}
+        return {'date': today.isoformat(), 'actions': build_actions(rows)}
 
     if parts == ['insights'] and method == 'GET':
         require(manager, 403, 'Manager access required')
@@ -712,7 +706,7 @@ def dispatch(path, method, data, user, db):
                            'guests': sum(r['party_size'] for r in today_rows),
                            'seats_total': seats_total,
                            'seats_used': sum(r['party_size'] for r in today_rows),
-                           'pending': len(build_actions(db, restaurant, today_rows)),
+                           'pending': len(build_actions(today_rows)),
                            'periods': periods}
         result['rule'] = guest_rule()
         return result

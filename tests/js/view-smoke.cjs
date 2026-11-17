@@ -1,4 +1,4 @@
-﻿/* Renders every view against the real API inside a tiny fake DOM.
+/* Renders every view against the real API inside a tiny fake DOM.
    Catches the class of bug that unit tests miss: a view that throws while building.
    Usage: BASE=http://127.0.0.1:PORT node tests/js/view-smoke.cjs          */
 const fs = require('fs');
@@ -30,6 +30,8 @@ async function login(email) {
 function buildRuntime() {
   const document = createDocument();
   ['nav', 'account', 'view', 'status', 'layer'].forEach((id) => document.getElementById(id));
+  // index.html ships the overlay hidden; mirror that so "wait until it opens" means something.
+  document.getElementById('layer').hidden = true;
   const listeners = {};
   const location = { _h: '' };
   Object.defineProperty(location, 'hash', {
@@ -69,6 +71,15 @@ function collect(node, predicate, out = []) {
   return out;
 }
 
+function clickByText(root, text) {
+  const target = collect(root, (node) => node.tagName === 'BUTTON' && (node.textContent || '').trim() === text)[0];
+  if (!target) return false;
+  target.dispatch('click');
+  return true;
+}
+
+const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
+
 (async function main() {
   const failures = [];
   const checks = [
@@ -96,6 +107,17 @@ function collect(node, predicate, out = []) {
       if (check.route === 'today') {
         const blocks = collect(document.getElementById('view'), (node) => (node.className || '').includes('tl-block'));
         if (!blocks.length) failures.push('today: timeline rendered no booking blocks');
+      }
+      if (check.route === 'bookings') {
+        // Opening a booking is the path every outcome goes through; render it for real.
+        if (!clickByText(document.getElementById('view'), 'Details')) {
+          failures.push('bookings: no Details button to open');
+        } else {
+          for (let tries = 0; tries < 40 && document.getElementById('layer').hidden; tries++) await tick(25);
+          const sheet = document.getElementById('layer').textContent;
+          if (!sheet.includes('Record an outcome')) failures.push('bookings: detail drawer did not open');
+          else console.log('ok   bookings/detail drawer (' + sheet.length + ' chars)');
+        }
       }
       if (!text.trim()) failures.push(check.role + '/' + check.route + ': rendered an empty view');
       console.log('ok   ' + check.role + '/' + check.route + ' (' + text.length + ' chars)');
