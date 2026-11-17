@@ -58,7 +58,7 @@
       await TW.api('status', { id: id, status: action.status });
       TW.closeLayer();
       TW.notify('Booking updated', 'ok');
-      TW.render();
+      TW.refresh();
     } catch (error) {
       fail(error);
     }
@@ -70,7 +70,7 @@
       await TW.api('reservations/' + id, { confirmed: value }, 'PATCH');
       TW.closeLayer();
       TW.notify(value ? 'Marked confirmed' : 'Confirmation removed', 'ok');
-      TW.render();
+      TW.refresh();
     } catch (error) {
       fail(error);
     }
@@ -305,26 +305,54 @@
     const planPanel = el('section', null, 'panel');
     const planHead = el('div', null, 'section-head');
     const planTitle = el('div');
-    planTitle.append(el('h3', 'Table timeline'), el('p', plan.date, 'muted'));
+    const planDate = el('p', plan.date, 'muted');
+    planTitle.append(el('h3', 'Table timeline'), planDate);
     planHead.append(planTitle);
+    /* One day at a time: the arrows ask for that day's rows and swap only the
+       timeline, so the rest of the shift stays exactly where it is. */
+    const timelineHost = el('div', null, 'timeline-host');
+    const tightNote = el('p', null, 'muted');
+    let shown = plan.date;
     const nav = el('div', null, 'actions');
-    nav.append(button('‹', 'btn btn-small btn-quiet', () => shiftDay(plan.date, -1)));
-    nav.append(button('Today', 'btn btn-small btn-quiet', () => { state.date = null; TW.render(); }));
-    nav.append(button('›', 'btn btn-small btn-quiet', () => shiftDay(plan.date, 1)));
+    nav.append(button('\u2039', 'btn btn-small btn-quiet', () => moveDay(-1)));
+    nav.append(button('Today', 'btn btn-small btn-quiet', () => { state.date = null; paintTimeline(null); }));
+    nav.append(button('\u203a', 'btn btn-small btn-quiet', () => moveDay(1)));
     planHead.append(nav);
-    planPanel.append(planHead);
-    planPanel.append(timelineBlock(plan.date, plan.bookings, plan.tables, plan.periods, plan.tight, plan.offset_min));
-    if (plan.tight.length) {
-      planPanel.append(el('p', 'Tight turns: ' + plan.tight.length + ' table handover(s) under 15 minutes.', 'muted'));
-    }
+    append(planPanel, planHead, timelineHost, tightNote);
     view.append(planPanel);
-  }
+    paintTimelineBody(plan);
 
-  function shiftDay(date, delta) {
-    const day = new Date(date + 'T00:00:00');
-    day.setDate(day.getDate() + delta);
-    state.date = TW.isoLocal(day);
-    TW.render();
+    function paintTimelineBody(next) {
+      shown = next.date;
+      planDate.textContent = next.date;
+      state.date = next.date === dash.today.date ? null : next.date;
+      TW.swap(timelineHost, timelineBlock(next.date, next.bookings, next.tables, next.periods, next.tight, next.offset_min));
+      tightNote.hidden = !next.tight.length;
+      tightNote.textContent = next.tight.length
+        ? 'Tight turns: ' + next.tight.length + ' table handover(s) under 15 minutes.'
+        : '';
+    }
+
+    function moveDay(delta) {
+      const day = new Date(shown + 'T00:00:00');
+      day.setDate(day.getDate() + delta);
+      state.date = TW.isoLocal(day);
+      paintTimeline(state.date);
+    }
+
+    async function paintTimeline(date) {
+      const finish = TW.busyLater(timelineHost);
+      let next;
+      try {
+        next = await TW.api('timeline' + (date ? '?date=' + date : ''));
+      } catch (error) {
+        finish();
+        fail(error);
+        return;
+      }
+      finish();
+      paintTimelineBody(next);
+    }
   }
 
   /* ------------------------------------------------------------ bookings */
@@ -340,20 +368,17 @@
   }
 
   async function bookings(view) {
-    let dash, data;
+    let dash;
     try {
-      [dash, data] = await Promise.all([
-        TW.api('dashboard'),
-        TW.api('reservations?scope=' + state.scope + '&status=' + state.status + '&table_id=' + state.table + '&limit=' + state.limit)
-      ]);
+      dash = await TW.api('dashboard');
     } catch (error) {
       return fail(error);
     }
     clear(view);
     const head = el('div', null, 'section-head');
     const title = el('div');
-    title.append(el('p', 'LEDGER', 'eyebrow'), el('h2', 'Every booking'));
-    title.append(el('p', data.total + ' booking(s) match. Showing ' + data.reservations.length + '.', 'muted'));
+    const subtitle = el('p', '', 'muted');
+    title.append(el('p', 'LEDGER', 'eyebrow'), el('h2', 'Every booking'), subtitle);
     head.append(title);
     view.append(head);
 
@@ -371,67 +396,109 @@
           select.append(option);
         });
         select.value = state[key];
-        select.addEventListener('change', () => { state[key] = select.value; state.limit = 200; TW.render(); });
+        /* The control keeps its node and its focus; only the ledger below changes. */
+        select.addEventListener('change', () => { state[key] = select.value; state.limit = 200; paintResults(); });
         selects[key] = select;
         filters.append(TW.field(label, select));
       });
     view.append(filters);
     filters.addEventListener('submit', (event) => event.preventDefault());
 
-    if (!data.reservations.length) {
-      view.append(TW.emptyState('No bookings match', 'Try a wider date range or clear the table filter.',
-        button('Reset filters', 'btn btn-quiet', () => { state.scope = 'all'; state.status = ''; state.table = ''; TW.render(); })));
-      return;
+    const resultsHost = el('div', null, 'ledger');
+    view.append(resultsHost);
+
+    let token = 0;
+
+    function resetFilters() {
+      state.scope = 'all';
+      state.status = '';
+      state.table = '';
+      state.limit = 200;
+      selects.scope.value = 'all';
+      selects.status.value = '';
+      selects.table.value = '';
+      paintResults();
     }
 
-    const wrap = el('div', null, 'table-wrap');
-    const table = el('table', null, 'stack-mobile');
-    table.append(el('caption', 'Bookings for ' + dash.restaurant.name + ', grouped by day.'));
-    const headRow = el('tr');
-    ['When', 'Guest', 'Table', 'Party', 'Status', 'Actions'].forEach((text) => headRow.append(el('th', text, null, { scope: 'col' })));
-    const thead = el('thead');
-    thead.append(headRow);
-    table.append(thead);
+    async function paintResults() {
+      const mine = ++token;
+      const finish = TW.busyLater(resultsHost);
+      let data;
+      try {
+        data = await TW.api('reservations?scope=' + state.scope + '&status=' + state.status
+          + '&table_id=' + state.table + '&limit=' + state.limit);
+      } catch (error) {
+        finish();
+        if (mine === token) fail(error);
+        return;
+      }
+      finish();
+      if (mine !== token) return;
+      subtitle.textContent = data.total + ' booking(s) match. Showing ' + data.reservations.length + '.';
+      TW.swap(resultsHost, ledgerOf(data));
+    }
 
-    dayGroups(data.reservations).forEach((rows, label) => {
-      const body = el('tbody');
-      const groupRow = el('tr');
-      const groupCell = el('th', label + ' · ' + rows.length, null, { scope: 'colgroup', colspan: '6' });
-      groupCell.className = 'group-cell';
-      groupRow.append(groupCell);
-      body.append(groupRow);
-      rows.forEach((row) => {
-        const tr = el('tr');
-        tr.append(el('td', TW.clock(row.start_at) + ' – ' + TW.clock(row.end_at), null, { 'data-label': 'When' }));
-        const guestCell = el('td', null, null, { 'data-label': 'Guest' });
-        guestCell.append(el('strong', row.guest.name));
-        if (row.note) {
-          const marker = badge('Note', 'warn');
-          marker.title = row.note;
-          guestCell.append(document.createTextNode(' '), marker);
-        }
-        guestCell.append(el('div'));
-        guestBadges(row.guest).forEach((b) => guestCell.lastChild.append(b));
-        tr.append(guestCell);
-        tr.append(el('td', row.label + ' · ' + row.capacity, null, { 'data-label': 'Table' }));
-        tr.append(el('td', String(row.party_size), null, { 'data-label': 'Party' }));
-        const statusCell = el('td', null, null, { 'data-label': 'Status' });
-        statusCell.append(statusBadge(row.status));
-        if (row.confirmed) statusCell.append(document.createTextNode(' '), badge('Confirmed', 'accent'));
-        tr.append(statusCell);
-        const actionCell = el('td', null, null, { 'data-label': 'Actions' });
-        actionCell.append(actionButtons(row));
-        tr.append(actionCell);
-        body.append(tr);
+    function ledgerOf(data) {
+      const box = el('div');
+      if (!data.reservations.length) {
+        box.append(TW.emptyState('No bookings match', 'Try a wider date range or clear the table filter.',
+          button('Reset filters', 'btn btn-quiet', resetFilters)));
+        return box;
+      }
+
+      const wrap = el('div', null, 'table-wrap');
+      const table = el('table', null, 'stack-mobile');
+      table.append(el('caption', 'Bookings for ' + dash.restaurant.name + ', grouped by day.'));
+      const headRow = el('tr');
+      ['When', 'Guest', 'Table', 'Party', 'Status', 'Actions'].forEach((text) => headRow.append(el('th', text, null, { scope: 'col' })));
+      const thead = el('thead');
+      thead.append(headRow);
+      table.append(thead);
+
+      dayGroups(data.reservations).forEach((rows, label) => {
+        const body = el('tbody');
+        const groupRow = el('tr');
+        const groupCell = el('th', label + ' · ' + rows.length, null, { scope: 'colgroup', colspan: '6' });
+        groupCell.className = 'group-cell';
+        groupRow.append(groupCell);
+        body.append(groupRow);
+        rows.forEach((row) => {
+          const tr = el('tr');
+          tr.append(el('td', TW.clock(row.start_at) + ' – ' + TW.clock(row.end_at), null, { 'data-label': 'When' }));
+          const guestCell = el('td', null, null, { 'data-label': 'Guest' });
+          guestCell.append(el('strong', row.guest.name));
+          if (row.note) {
+            const marker = badge('Note', 'warn');
+            marker.title = row.note;
+            guestCell.append(document.createTextNode(' '), marker);
+          }
+          guestCell.append(el('div'));
+          guestBadges(row.guest).forEach((b) => guestCell.lastChild.append(b));
+          tr.append(guestCell);
+          tr.append(el('td', row.label + ' · ' + row.capacity, null, { 'data-label': 'Table' }));
+          tr.append(el('td', String(row.party_size), null, { 'data-label': 'Party' }));
+          const statusCell = el('td', null, null, { 'data-label': 'Status' });
+          statusCell.append(statusBadge(row.status));
+          if (row.confirmed) statusCell.append(document.createTextNode(' '), badge('Confirmed', 'accent'));
+          tr.append(statusCell);
+          const actionCell = el('td', null, null, { 'data-label': 'Actions' });
+          actionCell.append(actionButtons(row));
+          tr.append(actionCell);
+          body.append(tr);
+        });
+        table.append(body);
       });
-      table.append(body);
-    });
-    wrap.append(table);
-    view.append(wrap);
+      wrap.append(table);
+      box.append(wrap);
 
-    if (data.reservations.length < data.total) {
-      view.append(button('Load more (' + (data.total - data.reservations.length) + ' left)', 'btn btn-quiet', () => { state.limit += 200; TW.render(); }));
+      if (data.reservations.length < data.total) {
+        box.append(button('Load more (' + (data.total - data.reservations.length) + ' left)', 'btn btn-quiet',
+          () => { state.limit += 200; paintResults(); }));
+      }
+      return box;
     }
+
+    await paintResults();
   }
 
   /* ------------------------------------------------------------- insight */
@@ -582,21 +649,23 @@
     clear(view);
     const head = el('div', null, 'section-head');
     const title = el('div');
-    title.append(el('p', 'INSIGHT', 'eyebrow'), el('h2', (data.days === 1 ? 'One day' : 'Last ' + data.days + ' days')));
-    title.append(el('p', data.from + ' \u2192 ' + data.to + ' \u00b7 the venue\u2019s own clock', 'muted'));
+    const heading = el('h2', '');
+    const rangeLine = el('p', '', 'muted');
+    title.append(el('p', 'INSIGHT', 'eyebrow'), heading, rangeLine);
     head.append(title);
     view.append(head);
 
     const controls = el('form', null, 'filters');
     controls.setAttribute('aria-label', 'Reporting window');
     const presets = el('div', null, 'presets');
+    const chips = [];
     [7, 14, 30, 90].forEach((days) => {
-      const on = state.insight.mode === 'days' && state.insight.days === days;
       const chip = button(days + ' days', 'preset', () => {
         state.insight = { mode: 'days', days: days, from: '', to: '' };
-        TW.render();
+        syncPresets();
+        load();
       });
-      chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+      chips.push({ days: days, node: chip });
       presets.append(chip);
     });
     controls.append(TW.field('Quick range', presets));
@@ -613,96 +682,140 @@
         return;
       }
       state.insight = { mode: 'range', days: state.insight.days, from: from.value, to: to.value };
-      TW.render();
+      syncPresets();
+      load();
     });
     view.append(controls);
 
-    const strip = el('div', null, 'kpis');
-    append(strip,
-      kpi('Bookings', data.totals.bookings, data.totals.guests + ' guests'),
-      kpi('Seated', data.totals.attended, data.totals.completed + ' completed sittings'),
-      kpi('No-show rate', percent(data.totals.no_show_rate), data.totals.no_shows + ' of ' + data.totals.completed),
-      kpi('Cancelled', data.totals.cancelled, percent(data.totals.cancel_rate) + ' of bookings'));
-    view.append(strip);
+    /* The window controls stay put; the report under them is replaced in one step. */
+    const report = el('div', null, 'insight-report');
+    view.append(report);
 
-    const trend = el('section', null, 'panel');
-    trend.append(el('h3', 'Bookings per day'));
-    trend.append(lineChart(data.series, data.days));
-    const legend = el('ul', null, 'legend legend-inline');
-    legend.append(legendItem('chart-bookings', 'Bookings'), legendItem('chart-noshows', 'No-shows'));
-    trend.append(legend);
-    const numbers = el('details', null, 'done');
-    numbers.append(el('summary', 'Show the daily numbers'));
-    const daily = el('table', null, 'stack-mobile');
-    daily.append(el('caption', 'The same series as the chart, day by day.'));
-    const dailyHead = el('tr');
-    ['Date', 'Bookings', 'Guests', 'Seated', 'No-shows'].forEach((text) => dailyHead.append(el('th', text, null, { scope: 'col' })));
-    const dailyHeadGroup = el('thead');
-    dailyHeadGroup.append(dailyHead);
-    daily.append(dailyHeadGroup);
-    const dailyBody = el('tbody');
-    data.series.forEach((day) => {
-      const tr = el('tr');
-      tr.append(el('td', day.date, null, { 'data-label': 'Date' }), el('td', String(day.bookings), null, { 'data-label': 'Bookings' }),
-        el('td', String(day.guests), null, { 'data-label': 'Guests' }), el('td', String(day.attended), null, { 'data-label': 'Seated' }),
-        el('td', String(day.no_shows), null, { 'data-label': 'No-shows' }));
-      dailyBody.append(tr);
-    });
-    daily.append(dailyBody);
-    numbers.append(daily);
-    trend.append(numbers);
-    view.append(trend);
-
-    const grid = el('div', null, 'grid grid-2');
-    const sources = el('section', null, 'panel');
-    sources.append(el('h3', 'Where bookings come from'));
-    if (!data.sources.length) {
-      sources.append(el('p', 'No bookings in this window.', 'muted'));
-    } else {
-      const pieWrap = el('div', null, 'pie-wrap');
-      pieWrap.append(pieChart(data.sources));
-      sources.append(pieWrap, sourceLegend(data.sources));
-      sources.append(el('p', 'Share of ' + data.totals.bookings + ' bookings taken in this window.', 'muted'));
+    function syncPresets() {
+      chips.forEach((chip) => {
+        const on = state.insight.mode === 'days' && state.insight.days === chip.days;
+        chip.node.setAttribute('aria-pressed', on ? 'true' : 'false');
+        chip.node.classList.toggle('preset-on', on);
+      });
     }
-    grid.append(sources);
 
-    const bands = el('section', null, 'panel');
-    bands.append(el('h3', 'No-shows by party size'));
-    const bandTable = el('table', null, 'stack-mobile');
-    bandTable.append(el('caption', 'Rate is no-shows divided by completed sittings, so unstarted bookings do not dilute it.'));
-    const bandHead = el('tr');
-    ['Party', 'Bookings', 'Completed', 'No-shows', 'No-show rate'].forEach((text) => bandHead.append(el('th', text, null, { scope: 'col' })));
-    const bandHeadGroup = el('thead');
-    bandHeadGroup.append(bandHead);
-    bandTable.append(bandHeadGroup);
-    const bandBody = el('tbody');
-    data.party_bands.forEach((band) => {
-      const tr = el('tr');
-      tr.append(el('td', band.band, null, { 'data-label': 'Party' }), el('td', String(band.bookings), null, { 'data-label': 'Bookings' }),
-        el('td', String(band.completed), null, { 'data-label': 'Completed' }), el('td', String(band.no_shows), null, { 'data-label': 'No-shows' }),
-        el('td', percent(band.rate), null, { 'data-label': 'No-show rate' }));
-      bandBody.append(tr);
-    });
-    bandTable.append(bandBody);
-    const bandFoot = el('tr');
-    bandFoot.append(el('th', 'All parties', null, { scope: 'row' }), el('td', String(data.totals.bookings), null, { 'data-label': 'Bookings' }),
-      el('td', String(data.totals.completed), null, { 'data-label': 'Completed' }), el('td', String(data.totals.no_shows), null, { 'data-label': 'No-shows' }),
-      el('td', percent(data.totals.no_show_rate), null, { 'data-label': 'No-show rate' }));
-    const bandFootGroup = el('tfoot');
-    bandFootGroup.append(bandFoot);
-    bandTable.append(bandFootGroup);
-    bands.append(bandTable);
-    if (!data.totals.completed) {
-      bands.append(el('p', 'No completed sittings yet in this window, so there is no rate to quote.', 'muted'));
+    async function load() {
+      const finish = TW.busyLater(report);
+      let next;
+      try {
+        next = await TW.api(insightQuery());
+      } catch (error) {
+        finish();
+        fail(error);
+        return;
+      }
+      finish();
+      paint(next);
     }
-    grid.append(bands);
-    view.append(grid);
 
-    const rule = el('section', null, 'panel');
-    rule.append(el('h3', 'How a guest is marked'));
-    rule.append(el('p', 'A booking shows "Needs confirmation" when the guest has at least ' + data.rule.min_samples + ' completed bookings at this venue and at least ' + Math.round(data.rule.ratio * 100) + '% of the last ' + data.rule.completed_window + ' were no-shows.', 'muted'));
-    rule.append(el('p', 'Only this venue\u2019s history is counted. Nothing from other restaurants is visible here.', 'muted'));
-    view.append(rule);
+    syncPresets();
+    paint(data);
+
+    function paint(data) {
+      heading.textContent = data.days === 1 ? 'One day' : 'Last ' + data.days + ' days';
+      rangeLine.textContent = data.from + ' \u2192 ' + data.to + ' \u00b7 the venue\u2019s own clock';
+      /* Keep the date fields honest: a quick range changes them too, and the report
+         and the fields must never disagree. */
+      from.value = data.from;
+      to.value = data.to;
+      from.max = data.to;
+      to.max = data.to;
+      const box = el('div');
+
+      const strip = el('div', null, 'kpis');
+      append(strip,
+        kpi('Bookings', data.totals.bookings, data.totals.guests + ' guests'),
+        kpi('Seated', data.totals.attended, data.totals.completed + ' completed sittings'),
+        kpi('No-show rate', percent(data.totals.no_show_rate), data.totals.no_shows + ' of ' + data.totals.completed),
+        kpi('Cancelled', data.totals.cancelled, percent(data.totals.cancel_rate) + ' of bookings'));
+      box.append(strip);
+
+      const trend = el('section', null, 'panel');
+      trend.append(el('h3', 'Bookings per day'));
+      trend.append(lineChart(data.series, data.days));
+      const legend = el('ul', null, 'legend legend-inline');
+      legend.append(legendItem('chart-bookings', 'Bookings'), legendItem('chart-noshows', 'No-shows'));
+      trend.append(legend);
+      const numbers = el('details', null, 'done');
+      numbers.append(el('summary', 'Show the daily numbers'));
+      const daily = el('table', null, 'stack-mobile');
+      daily.append(el('caption', 'The same series as the chart, day by day.'));
+      const dailyHead = el('tr');
+      ['Date', 'Bookings', 'Guests', 'Seated', 'No-shows'].forEach((text) => dailyHead.append(el('th', text, null, { scope: 'col' })));
+      const dailyHeadGroup = el('thead');
+      dailyHeadGroup.append(dailyHead);
+      daily.append(dailyHeadGroup);
+      const dailyBody = el('tbody');
+      data.series.forEach((day) => {
+        const tr = el('tr');
+        tr.append(el('td', day.date, null, { 'data-label': 'Date' }), el('td', String(day.bookings), null, { 'data-label': 'Bookings' }),
+          el('td', String(day.guests), null, { 'data-label': 'Guests' }), el('td', String(day.attended), null, { 'data-label': 'Seated' }),
+          el('td', String(day.no_shows), null, { 'data-label': 'No-shows' }));
+        dailyBody.append(tr);
+      });
+      daily.append(dailyBody);
+      numbers.append(daily);
+      trend.append(numbers);
+      box.append(trend);
+
+      const grid = el('div', null, 'grid grid-2');
+      const sources = el('section', null, 'panel');
+      sources.append(el('h3', 'Where bookings come from'));
+      if (!data.sources.length) {
+        sources.append(el('p', 'No bookings in this window.', 'muted'));
+      } else {
+        const pieWrap = el('div', null, 'pie-wrap');
+        pieWrap.append(pieChart(data.sources));
+        sources.append(pieWrap, sourceLegend(data.sources));
+        sources.append(el('p', 'Share of ' + data.totals.bookings + ' bookings taken in this window.', 'muted'));
+      }
+      grid.append(sources);
+
+      const bands = el('section', null, 'panel');
+      bands.append(el('h3', 'No-shows by party size'));
+      const bandTable = el('table', null, 'stack-mobile');
+      bandTable.append(el('caption', 'Rate is no-shows divided by completed sittings, so unstarted bookings do not dilute it.'));
+      const bandHead = el('tr');
+      ['Party', 'Bookings', 'Completed', 'No-shows', 'No-show rate'].forEach((text) => bandHead.append(el('th', text, null, { scope: 'col' })));
+      const bandHeadGroup = el('thead');
+      bandHeadGroup.append(bandHead);
+      bandTable.append(bandHeadGroup);
+      const bandBody = el('tbody');
+      data.party_bands.forEach((band) => {
+        const tr = el('tr');
+        tr.append(el('td', band.band, null, { 'data-label': 'Party' }), el('td', String(band.bookings), null, { 'data-label': 'Bookings' }),
+          el('td', String(band.completed), null, { 'data-label': 'Completed' }), el('td', String(band.no_shows), null, { 'data-label': 'No-shows' }),
+          el('td', percent(band.rate), null, { 'data-label': 'No-show rate' }));
+        bandBody.append(tr);
+      });
+      bandTable.append(bandBody);
+      const bandFoot = el('tr');
+      bandFoot.append(el('th', 'All parties', null, { scope: 'row' }), el('td', String(data.totals.bookings), null, { 'data-label': 'Bookings' }),
+        el('td', String(data.totals.completed), null, { 'data-label': 'Completed' }), el('td', String(data.totals.no_shows), null, { 'data-label': 'No-shows' }),
+        el('td', percent(data.totals.no_show_rate), null, { 'data-label': 'No-show rate' }));
+      const bandFootGroup = el('tfoot');
+      bandFootGroup.append(bandFoot);
+      bandTable.append(bandFootGroup);
+      bands.append(bandTable);
+      if (!data.totals.completed) {
+        bands.append(el('p', 'No completed sittings yet in this window, so there is no rate to quote.', 'muted'));
+      }
+      grid.append(bands);
+      box.append(grid);
+
+      const rule = el('section', null, 'panel');
+      rule.append(el('h3', 'How a guest is marked'));
+      rule.append(el('p', 'A booking shows "Needs confirmation" when the guest has at least ' + data.rule.min_samples + ' completed bookings at this venue and at least ' + Math.round(data.rule.ratio * 100) + '% of the last ' + data.rule.completed_window + ' were no-shows.', 'muted'));
+      rule.append(el('p', 'Only this venue\u2019s history is counted. Nothing from other restaurants is visible here.', 'muted'));
+      box.append(rule);
+
+      TW.swap(report, box);
+    }
   }
 
   /* ------------------------------------------------------------ settings */
@@ -749,7 +862,7 @@
         try {
           await TW.api('tables/' + table.id, { capacity: Number(seats.value) }, 'PATCH');
           TW.notify('Table updated', 'ok');
-          TW.render();
+          TW.refresh();
         } catch (error) {
           TW.fieldError(seats, error.message);
         }
@@ -758,7 +871,7 @@
         try {
           await TW.api('tables/' + table.id, { active: !table.active }, 'PATCH');
           TW.notify(table.active ? 'Table deactivated' : 'Table reactivated', 'ok');
-          TW.render();
+          TW.refresh();
         } catch (error) {
           TW.notify(error.message, 'error');
         }
@@ -785,7 +898,7 @@
             try {
               await TW.api('waitlist/' + request.id + '/notify', {}, 'POST');
               TW.notify('Guest notified. The table is still not held.', 'ok');
-              TW.render();
+              TW.refresh();
             } catch (error) {
               fail(error);
             }
@@ -878,7 +991,7 @@
         else await TW.api('service-periods', { weekday: weekday, label: body.label, open_min: openMin, close_min: closeMin });
         TW.closeLayer();
         TW.notify(period ? 'Hours updated' : 'Hours added', 'ok');
-        TW.render();
+        TW.refresh();
       } catch (error) {
         TW.fieldError(label, error.message);
         submit.disabled = false;
@@ -893,7 +1006,7 @@
     try {
       await TW.api('service-periods/' + period.id, {}, 'DELETE');
       TW.notify('Hours removed', 'ok');
-      TW.render();
+      TW.refresh();
     } catch (error) {
       fail(error);
     }
@@ -942,7 +1055,7 @@
       try {
         await TW.api('settings', { slot_interval_min: Number(gridSelect.value), durations: durations }, 'PATCH');
         TW.notify('Booking rules saved', 'ok');
-        TW.render();
+        TW.refresh();
       } catch (error) {
         TW.notify(error.message, 'error');
         submit.disabled = false;
@@ -968,7 +1081,7 @@
         await TW.api('tables', { label: label.value.trim(), capacity: Number(seats.value) });
         TW.closeLayer();
         TW.notify('Table added', 'ok');
-        TW.render();
+        TW.refresh();
       } catch (error) {
         TW.fieldError(label, error.message);
         submit.disabled = false;
