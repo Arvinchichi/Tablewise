@@ -11,15 +11,34 @@ CREATE TABLE restaurants(
   description TEXT,
   -- Fixed offset from UTC for this venue's service periods. A demo stand-in for IANA
   -- zones (stdlib zoneinfo has no database on Windows); no DST support.
-  utc_offset_min INTEGER NOT NULL DEFAULT 0 CHECK(utc_offset_min BETWEEN -720 AND 840)
+  utc_offset_min INTEGER NOT NULL DEFAULT 0 CHECK(utc_offset_min BETWEEN -720 AND 840),
+  -- Start times are offered on this grid inside a service period (17:00, 17:30, ...).
+  slot_interval_min INTEGER NOT NULL DEFAULT 30 CHECK(slot_interval_min IN (15,30,45,60,90,120))
 );
 CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('customer','manager')), restaurant_id INTEGER REFERENCES restaurants(id), CHECK((role='manager')=(restaurant_id IS NOT NULL)));
 CREATE INDEX idx_restaurant_managers ON users(restaurant_id);
+-- The sittings a venue sells. A guest picks one; the table is held for exactly that long.
+CREATE TABLE venue_durations(restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), minutes INTEGER NOT NULL CHECK(minutes IN (60,90,120)), PRIMARY KEY(restaurant_id,minutes));
 CREATE TABLE dining_tables(id INTEGER PRIMARY KEY, restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), label TEXT NOT NULL, capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 20), active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), UNIQUE(restaurant_id,label));
 -- weekday: 0=Monday. open_min/close_min are minutes from local midnight; close may be 1440.
 CREATE TABLE service_periods(id INTEGER PRIMARY KEY, restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), weekday INTEGER NOT NULL CHECK(weekday BETWEEN 0 AND 6), label TEXT NOT NULL, open_min INTEGER NOT NULL CHECK(open_min BETWEEN 0 AND 1439), close_min INTEGER NOT NULL CHECK(close_min BETWEEN 1 AND 1441), CHECK(close_min>open_min), UNIQUE(restaurant_id,weekday,label));
 CREATE INDEX idx_service_periods ON service_periods(restaurant_id,weekday);
-CREATE TABLE reservations(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), table_id INTEGER NOT NULL REFERENCES dining_tables(id), start_at TEXT NOT NULL, end_at TEXT NOT NULL, party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20), status TEXT NOT NULL DEFAULT 'booked' CHECK(status IN ('booked','cancelled','attended','no_show')), note TEXT, source TEXT NOT NULL DEFAULT 'online' CHECK(source IN ('online','phone','walk_in')), CHECK(end_at>start_at));
+CREATE TABLE reservations(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  table_id INTEGER NOT NULL REFERENCES dining_tables(id),
+  start_at TEXT NOT NULL,
+  end_at TEXT NOT NULL,
+  party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20),
+  status TEXT NOT NULL DEFAULT 'booked' CHECK(status IN ('booked','cancelled','attended','no_show')),
+  note TEXT,
+  source TEXT NOT NULL DEFAULT 'online' CHECK(source IN ('online','phone','walk_in')),
+  -- The manager called the guest and the time is settled. Cleared when the time moves.
+  confirmed_at TEXT,
+  confirmed_by INTEGER REFERENCES users(id),
+  CHECK((confirmed_at IS NULL)=(confirmed_by IS NULL)),
+  CHECK(end_at>start_at)
+);
 CREATE INDEX idx_booking_overlap ON reservations(table_id,status,start_at,end_at);
 CREATE INDEX idx_user_history ON reservations(user_id,start_at DESC);
 CREATE INDEX idx_reservation_window ON reservations(start_at,status);
@@ -33,4 +52,31 @@ CREATE TRIGGER booking_overlap BEFORE INSERT ON reservations WHEN NEW.status='bo
 -- Rescheduling and party-size changes must face the same rules as insertion.
 CREATE TRIGGER booking_capacity_update BEFORE UPDATE OF party_size,table_id ON reservations WHEN NEW.party_size>(SELECT capacity FROM dining_tables WHERE id=NEW.table_id) BEGIN SELECT RAISE(ABORT,'Table capacity exceeded'); END;
 CREATE TRIGGER booking_overlap_update BEFORE UPDATE OF start_at,end_at,table_id,status ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE id<>NEW.id AND table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
-PRAGMA user_version=3;
+-- A sitting must sit entirely inside one service period of its venue's weekday, and
+-- inside a single local day. Enforced here as well as in the API so no writer (seed
+-- script, import, ad-hoc SQL) can create a bar that falls outside opening hours.
+CREATE TRIGGER booking_service_window BEFORE INSERT ON reservations
+WHEN NOT EXISTS (
+  SELECT 1 FROM dining_tables t
+    JOIN restaurants s ON s.id=t.restaurant_id
+    JOIN service_periods p ON p.restaurant_id=s.id
+  WHERE t.id=NEW.table_id
+    AND p.weekday=(CAST(strftime('%w',NEW.start_at,(s.utc_offset_min||' minutes')) AS INTEGER)+6)%7
+    AND date(NEW.start_at,(s.utc_offset_min||' minutes'))=date(NEW.end_at,(s.utc_offset_min||' minutes'))
+    AND p.open_min<=CAST(strftime('%H',NEW.start_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.start_at,(s.utc_offset_min||' minutes')) AS INTEGER)
+    AND p.close_min>=CAST(strftime('%H',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)
+)
+BEGIN SELECT RAISE(ABORT,'Outside service hours'); END;
+CREATE TRIGGER booking_service_window_update BEFORE UPDATE OF start_at,end_at,table_id ON reservations
+WHEN NOT EXISTS (
+  SELECT 1 FROM dining_tables t
+    JOIN restaurants s ON s.id=t.restaurant_id
+    JOIN service_periods p ON p.restaurant_id=s.id
+  WHERE t.id=NEW.table_id
+    AND p.weekday=(CAST(strftime('%w',NEW.start_at,(s.utc_offset_min||' minutes')) AS INTEGER)+6)%7
+    AND date(NEW.start_at,(s.utc_offset_min||' minutes'))=date(NEW.end_at,(s.utc_offset_min||' minutes'))
+    AND p.open_min<=CAST(strftime('%H',NEW.start_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.start_at,(s.utc_offset_min||' minutes')) AS INTEGER)
+    AND p.close_min>=CAST(strftime('%H',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)
+)
+BEGIN SELECT RAISE(ABORT,'Outside service hours'); END;
+PRAGMA user_version=4;

@@ -13,9 +13,11 @@ from socketserver import ThreadingMixIn
 
 ROOT = Path(__file__).parent
 DB = os.environ.get('DATABASE_PATH', str(ROOT / 'restaurant.db'))
-SCHEMA_VERSION = 3  # v3 adds service periods, guest notes/source, table activation and UPDATE triggers.
+SCHEMA_VERSION = 4  # v4 adds confirmation, per-venue sittings/booking grid and the service-window trigger.
 SESSIONS = {}  # Single-process demo sessions; restart requires login again.
-DURATIONS = (60, 90, 120)
+DURATIONS = (60, 90, 120)  # the sittings a venue may sell
+GRIDS = (15, 30, 45, 60, 90, 120)  # allowed spacing of offered start times
+DEFAULT_DURATION = 90
 NO_SHOW_RATIO = .3
 NO_SHOW_MIN_SAMPLES = 3
 LATE_GRACE_MIN = 15
@@ -79,6 +81,39 @@ def local_today(db, rid):
     return to_local(now().isoformat(timespec='minutes'), offset_of(db, rid)).date()
 
 
+def clock_of(minutes):
+    return '%02d:%02d' % (minutes // 60, minutes % 60)
+
+
+def venue_durations(db, rid):
+    """The sittings this venue sells, shortest first."""
+    return [row[0] for row in db.execute('SELECT minutes FROM venue_durations WHERE restaurant_id=? ORDER BY minutes', (rid,))]
+
+
+def venue_grid(db, rid):
+    row = db.execute('SELECT slot_interval_min FROM restaurants WHERE id=?', (rid,)).fetchone()
+    return row[0] if row else 30
+
+
+def require_duration(db, rid, minutes):
+    offered = venue_durations(db, rid)
+    require(minutes in offered, 400,
+            'This restaurant offers ' + ', '.join(str(value) + '-minute' for value in offered) + ' sittings')
+
+
+def periods_of(db, rid):
+    return [dict(row) for row in db.execute(
+        'SELECT id,weekday,label,open_min,close_min FROM service_periods WHERE restaurant_id=? ORDER BY weekday,open_min', (rid,))]
+
+
+def bookings_out_of_hours(db, rid):
+    """Upcoming bookings that a change to the opening hours would strand."""
+    stamp = now().isoformat(timespec='minutes')
+    rows = db.execute("SELECT r.start_at,r.end_at FROM reservations r JOIN dining_tables t ON t.id=r.table_id "
+                      "WHERE t.restaurant_id=? AND r.status='booked' AND r.start_at>?", (rid, stamp)).fetchall()
+    return sum(1 for row in rows if not service_period_for(db, rid, row['start_at'], row['end_at']))
+
+
 def service_period_for(db, rid, start_iso, end_iso):
     """The service period fully containing [start,end), or None."""
     off = offset_of(db, rid)
@@ -100,6 +135,7 @@ def free_tables(db, rid, start_iso, end_iso, party):
 def day_slots(db, rid, day, party, duration, limit=3, label=None):
     """Earliest bookable local start times on a date, as ISO UTC strings."""
     off = offset_of(db, rid)
+    grid = venue_grid(db, rid)
     out = []
     query = 'SELECT * FROM service_periods WHERE restaurant_id=? AND weekday=?'
     args = [rid, day.weekday()]
@@ -107,7 +143,7 @@ def day_slots(db, rid, day, party, duration, limit=3, label=None):
         query += ' AND label=?'
         args.append(label)
     for period in db.execute(query + ' ORDER BY open_min', args).fetchall():
-        for minutes in range(period['open_min'], period['close_min'] - duration + 1, 30):
+        for minutes in range(period['open_min'], period['close_min'] - duration + 1, grid):
             start = to_utc(dt.datetime.combine(day, dt.time(minutes // 60, minutes % 60)), off)
             if start <= now():
                 continue
@@ -121,6 +157,52 @@ def day_slots(db, rid, day, party, duration, limit=3, label=None):
 
 def guest_rule():
     return {'completed_window': 20, 'min_samples': NO_SHOW_MIN_SAMPLES, 'ratio': NO_SHOW_RATIO}
+
+
+def insight_window(data, today):
+    """The reporting window: `days` back from today, or an explicit from/to range."""
+    if data.get('from') or data.get('to'):
+        try:
+            first = dt.date.fromisoformat(str(data.get('from') or ''))
+            last = dt.date.fromisoformat(str(data.get('to') or ''))
+        except ValueError:
+            raise APIError(400, 'Invalid date range')
+        require(first <= last, 400, 'The start date must be on or before the end date')
+        require(last <= today, 400, 'The window cannot end after today')
+        require((last - first).days + 1 <= 366, 400, 'Pick a window of a year or less')
+        return first, last
+    try:
+        days = int(data.get('days') or 30)
+    except (TypeError, ValueError):
+        raise APIError(400, 'Invalid range')
+    require(7 <= days <= 365, 400, 'Pick between 7 and 365 days')
+    return today - dt.timedelta(days=days - 1), today
+
+
+def period_fields(data):
+    """Validate the four fields that describe one service period."""
+    try:
+        weekday = int(data['weekday'])
+        label = str(data['label']).strip()
+        open_min = int(data['open_min'])
+        close_min = int(data['close_min'])
+    except (KeyError, TypeError, ValueError):
+        raise APIError(400, 'Service hours need a weekday, a name and a start and end time')
+    require(0 <= weekday <= 6 and 0 <= open_min < close_min <= 1440 and 1 <= len(label) <= 24, 400,
+            'Service hours need a weekday, a name and an end after the start')
+    return weekday, label, open_min, close_min
+
+
+def ensure_free_slot(db, rid, weekday, label, open_min, close_min, exclude=None):
+    """No two periods may overlap or share a name on the same weekday."""
+    clash = db.execute('SELECT label,open_min,close_min FROM service_periods WHERE restaurant_id=? AND weekday=? '
+                       'AND id<>? AND open_min<? AND close_min>?',
+                       (rid, weekday, exclude or -1, close_min, open_min)).fetchone()
+    if clash:
+        raise APIError(409, 'Overlaps ' + clash['label'] + ' (' + clock_of(clash['open_min']) + '\u2013' + clock_of(clash['close_min']) + ')')
+    if db.execute('SELECT 1 FROM service_periods WHERE restaurant_id=? AND weekday=? AND label=? AND id<>?',
+                  (rid, weekday, label, exclude or -1)).fetchone():
+        raise APIError(409, 'A period with that name already exists that day')
 
 
 def init_db():
@@ -145,6 +227,8 @@ def init_db():
             db.execute('INSERT INTO users(email,name,password,role,restaurant_id) VALUES(?,?,?,?,?)', (email, name, password('Demo12345!'), role, rid))
         for index, name in enumerate(restaurants):
             rid = restaurants[name]
+            for minutes in (60, 90, 120):
+                db.execute('INSERT INTO venue_durations(restaurant_id,minutes) VALUES(?,?)', (rid, minutes))
             for i, cap in enumerate([2, 2, 4, 4, 6, 8], 1):
                 db.execute('INSERT INTO dining_tables(restaurant_id,label,capacity) VALUES(?,?,?)', (rid, f'T{i:02}', cap))
             # Sora Dining closes on Mondays to exercise "no service today".
@@ -169,10 +253,17 @@ def init_db():
             start = to_utc(dt.datetime.combine(today + dt.timedelta(days=days), dt.time(hour, minute)), 480)
             db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,note,source) VALUES(?,?,?,?,?,?,?)',
                        (user_id, table_id, start.isoformat(timespec='minutes'), (start + dt.timedelta(minutes=duration)).isoformat(timespec='minutes'), party, note, source))
-        # One booking already past its start, still unactioned: the workspace opens with a real to-do.
-        late_start = now() - dt.timedelta(minutes=20)
+        # One booking later today, inside lunch service: the workspace opens with work
+        # in progress instead of an empty shift. (Seeded rows go through the same
+        # service-window trigger as real ones, so this cannot be a 3 a.m. sitting.)
+        noon = to_utc(dt.datetime.combine(today, dt.time(12, 0)), 480)
         db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,note) VALUES(1,3,?,?,4,?)',
-                   (late_start.isoformat(timespec='minutes'), (late_start + dt.timedelta(minutes=90)).isoformat(timespec='minutes'), 'Birthday cake in the walk-in.'))
+                   (noon.isoformat(timespec='minutes'), (noon + dt.timedelta(minutes=90)).isoformat(timespec='minutes'),
+                    'Birthday cake in the walk-in.'))
+        # One booking cancelled today, so the collapsed "handled" list is not empty.
+        evening = to_utc(dt.datetime.combine(today, dt.time(19, 0)), 480)
+        db.execute("INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,status) VALUES(3,2,?,?,2,'cancelled')",
+                   (evening.isoformat(timespec='minutes'), (evening + dt.timedelta(minutes=90)).isoformat(timespec='minutes')))
         db.execute('INSERT INTO waitlist_requests(user_id,restaurant_id,date,from_min,to_min,party_size,note,status,created_at) VALUES(3,1,?,?,?,?,?,?,?)',
                    ((today + dt.timedelta(days=1)).isoformat(), 1140, 1200, 2, 'Any table near the window.', 'active', now().isoformat(timespec='minutes')))
         refresh_risk(db, 1)
@@ -196,11 +287,12 @@ def interval(data):
         start = dt.datetime.fromisoformat(data['start_at'])
         if start.tzinfo:
             start = start.astimezone(dt.timezone.utc).replace(tzinfo=None)
-        minutes = int(data.get('duration', 90))
+        minutes = int(data.get('duration', DEFAULT_DURATION))
         party = int(data.get('party_size', 2))
         require(minutes in DURATIONS and 1 <= party <= 20, 400, 'Invalid duration or party size')
         require(start > now(), 400, 'Choose a future time')
-        return start.isoformat(timespec='minutes'), (start + dt.timedelta(minutes=minutes)).isoformat(timespec='minutes'), party
+        return (start.isoformat(timespec='minutes'), (start + dt.timedelta(minutes=minutes)).isoformat(timespec='minutes'),
+                party, minutes)
     except (KeyError, ValueError, TypeError):
         raise APIError(400, 'Invalid booking details')
 
@@ -232,8 +324,10 @@ def is_flagged(completed, no_shows):
 
 
 def shape_reservation(row, stats=None):
-    item = {k: row[k] for k in ('id', 'table_id', 'start_at', 'end_at', 'party_size', 'status', 'note', 'source', 'restaurant', 'label', 'capacity')}
+    item = {k: row[k] for k in ('id', 'table_id', 'start_at', 'end_at', 'party_size', 'status', 'note', 'source',
+                                'restaurant', 'label', 'capacity', 'confirmed_at')}
     item['restaurant_id'] = row['restaurant_id']
+    item['confirmed'] = bool(row['confirmed_at'])
     completed, no_shows = (stats or {}).get(row['user_id'], (0, 0))
     item['guest'] = {'name': row['guest_name'], 'completed': completed, 'no_shows': no_shows,
                      'flagged': is_flagged(completed, no_shows), 'visits': row['guest_visits'],
@@ -278,14 +372,18 @@ def dispatched_action(row, kind, fact, advice, label, status):
 
 
 def build_actions(rows):
-    """Ordered to-do list for the current shift, computed from reservation rows."""
+    """Ordered to-do list for the current shift, computed from reservation rows.
+
+    A booking the manager already confirmed is not a task any more; it moves to the
+    collapsed "handled" list that `/api/actions` returns separately.
+    """
     stamp = now()
     late, unresolved, imminent, flagged, large = [], [], [], [], []
     for row in rows:
         guest = row['guest']
         start, end = dt.datetime.fromisoformat(row['start_at']), dt.datetime.fromisoformat(row['end_at'])
         when = start.strftime('%H:%M')
-        if row['status'] != 'booked':
+        if row['status'] != 'booked' or row['confirmed_at']:
             continue
         if end <= stamp:
             minutes = int((stamp - end).total_seconds() // 60)
@@ -300,12 +398,22 @@ def build_actions(rows):
                                               'Check notes and the table setup before they arrive.', 'Open booking', 'open'))
         elif guest['flagged']:
             flagged.append(dispatched_action(row, 'flagged', f'{when} · {guest["name"]} · {guest["no_shows"]} of {guest["completed"]} completed bookings were no-shows',
-                                             'Confirm by phone a day ahead; keep the table but treat it as unconfirmed.', 'Open booking', 'open'))
+                                             'Call to confirm, then mark it confirmed. The table stays held.', 'Mark confirmed', 'confirmed'))
         elif row['party_size'] >= 7 or row['note']:
             reason = 'large party' if row['party_size'] >= 7 else 'has a note'
             large.append(dispatched_action(row, 'large', f'{when} · {row["label"]} · {row["party_size"]} guests · {reason}',
                                            'Confirm table setup and any pre-orders.', 'Open booking', 'open'))
     return late + unresolved + imminent + flagged + large
+
+
+def handled_today(rows):
+    """Bookings that need no further action today: confirmed, cancelled, or recorded."""
+    done = [{'id': row['id'], 'guest': row['guest']['name'], 'table': row['label'], 'party_size': row['party_size'],
+             'start_at': row['start_at'], 'end_at': row['end_at'], 'status': row['status'],
+             'confirmed_at': row['confirmed_at']}
+            for row in rows if row['status'] != 'booked' or row['confirmed_at']]
+    done.sort(key=lambda item: (item['confirmed_at'] or item['start_at']), reverse=True)
+    return done
 
 
 def dispatch(path, method, data, user, db):
@@ -341,7 +449,7 @@ def dispatch(path, method, data, user, db):
         require(row, 404, 'Restaurant not found')
         venue = dict(row)
         venue['managers'] = [r['name'] for r in db.execute('SELECT name FROM users WHERE restaurant_id=? ORDER BY name', (rid,))]
-        periods = [dict(r) for r in db.execute('SELECT weekday,label,open_min,close_min FROM service_periods WHERE restaurant_id=? ORDER BY weekday,open_min', (rid,))]
+        periods = periods_of(db, rid)
         day_q = data.get('date') or local_today(db, rid).isoformat()
         try:
             day = dt.date.fromisoformat(str(day_q))
@@ -349,10 +457,19 @@ def dispatch(path, method, data, user, db):
             raise APIError(400, 'Invalid date')
         party = int(data.get('party_size', 2))
         require(1 <= party <= 20, 400, 'Invalid party size')
+        durations = venue_durations(db, rid)
+        require(durations, 409, 'This restaurant has no sittings configured')
+        default = DEFAULT_DURATION if DEFAULT_DURATION in durations else durations[0]
+        try:
+            duration = int(data.get('duration') or default)
+        except (TypeError, ValueError):
+            raise APIError(400, 'Invalid duration')
+        require_duration(db, rid, duration)
         slot_limit = max(1, min(int(data.get('slot_limit') or 6), 24))
         return {'restaurant': venue, 'service_periods': periods, 'date': day.isoformat(),
+                'durations': durations, 'duration': duration, 'slot_interval_min': venue_grid(db, rid),
                 'slots': [{'start_at': s, 'label': to_local(s, offset_of(db, rid)).strftime('%H:%M')}
-                          for s in day_slots(db, rid, day, party, 90, limit=slot_limit, label=str(data.get('period') or '') or None)]}
+                          for s in day_slots(db, rid, day, party, duration, limit=slot_limit, label=str(data.get('period') or '') or None)]}
 
     if parts == ['tables'] and method == 'POST':
         require(manager, 403, 'Manager access required')
@@ -387,18 +504,19 @@ def dispatch(path, method, data, user, db):
         return {'ok': True}
 
     if parts == ['availability']:
-        start, end, party = interval(data)
+        start, end, party, minutes = interval(data)
         requested = int(data['restaurant_id'])
         if manager:
             own_restaurant(requested)
+        require_duration(db, requested, minutes)
         period = service_period_for(db, requested, start, end)
         tables = [] if not period else [dict(r) for r in free_tables(db, requested, start, end, party)]
-        result = {'tables': tables, 'open': bool(period), 'service': period['label'] if period else None}
+        result = {'tables': tables, 'open': bool(period), 'service': period['label'] if period else None, 'duration': minutes}
         if not period:
             day = to_local(start, offset_of(db, requested)).date()
-            result['next_slots'] = day_slots(db, requested, day, party, 90)
+            result['next_slots'] = day_slots(db, requested, day, party, minutes)
             if not result['next_slots']:
-                result['next_slots'] = day_slots(db, requested, day + dt.timedelta(days=1), party, 90)
+                result['next_slots'] = day_slots(db, requested, day + dt.timedelta(days=1), party, minutes)
         if data.get('nearby'):
             off = offset_of(db, requested)
             day = to_local(start, off).date()
@@ -407,7 +525,7 @@ def dispatch(path, method, data, user, db):
                 if len(nearby) >= 3:
                     break
                 candidate_day = day + dt.timedelta(days=shift)
-                for slot in day_slots(db, requested, candidate_day, party, 90, limit=3):
+                for slot in day_slots(db, requested, candidate_day, party, minutes, limit=3):
                     if slot != start and slot not in [n['start_at'] for n in nearby]:
                         nearby.append({'start_at': slot, 'label': to_local(slot, off).strftime('%a %H:%M')})
                     if len(nearby) >= 3:
@@ -419,6 +537,10 @@ def dispatch(path, method, data, user, db):
         party = int(data.get('party_size', 2))
         require(1 <= party <= 20, 400, 'Invalid party size')
         period = str(data.get('period') or '') or None
+        try:
+            wanted_duration = int(data['duration']) if data.get('duration') else None
+        except (TypeError, ValueError):
+            raise APIError(400, 'Invalid duration')
         day_q = data.get('date')
         if day_q:
             try:
@@ -430,18 +552,22 @@ def dispatch(path, method, data, user, db):
             rid = venue['id']
             if manager and rid != restaurant:
                 continue
+            durations = venue_durations(db, rid)
+            minutes = wanted_duration or (DEFAULT_DURATION if DEFAULT_DURATION in durations else durations[0])
+            require_duration(db, rid, minutes)
             # No date given: each venue means "its own today", not the server's.
             local_day = day if day_q else local_today(db, rid)
             off = offset_of(db, rid)
-            slots = day_slots(db, rid, local_day, party, 90, limit=1, label=period)
+            slots = day_slots(db, rid, local_day, party, minutes, limit=1, label=period)
             label = None if not slots else to_local(slots[0], off).strftime('%H:%M')
             out.append({'id': rid, 'date': local_day.isoformat(), 'status': 'available' if label else 'full',
-                        'next_slot': slots[0] if slots else None, 'next_label': label, 'period': period})
+                        'next_slot': slots[0] if slots else None, 'next_label': label, 'period': period,
+                        'duration': minutes})
         return {'date': day.isoformat() if day_q else None, 'period': period, 'restaurants': out}
 
     if parts == ['reservations'] and method == 'POST':
         require(not manager, 403, 'Use a customer account to book')
-        start, end, party = interval(data)
+        start, end, party, minutes = interval(data)
         db.execute('BEGIN IMMEDIATE')
         try:
             table = int(data['table_id'])
@@ -449,6 +575,7 @@ def dispatch(path, method, data, user, db):
             require(row, 404, 'Table not found')
             require(row['active'], 409, 'Table is not available')
             require(party <= row['capacity'], 409, 'Table capacity exceeded')
+            require_duration(db, row['restaurant'], minutes)
             require(service_period_for(db, row['restaurant'], start, end), 409, 'The restaurant is closed at that time')
             busy = db.execute("SELECT COUNT(*) FROM reservations WHERE table_id=? AND status IN ('booked','attended','no_show') AND start_at<? AND end_at>?", (table, end, start)).fetchone()[0]
             require(not busy, 409, 'Table already booked')
@@ -509,10 +636,19 @@ def dispatch(path, method, data, user, db):
     if len(parts) == 2 and parts[0] == 'reservations' and method == 'PATCH':
         row = guarded_reservation(db, int(parts[1]), user)
         require(row['status'] == 'booked', 409, 'Booking already finalized')
+        if 'confirmed' in data:
+            require(manager, 403, 'Manager access required')
+            if data['confirmed']:
+                require(row['start_at'] > now().isoformat(timespec='minutes'), 409, 'This booking has already started')
+                db.execute('UPDATE reservations SET confirmed_at=?,confirmed_by=? WHERE id=?',
+                           (now().isoformat(timespec='minutes'), uid, row['id']))
+            else:
+                db.execute('UPDATE reservations SET confirmed_at=NULL,confirmed_by=NULL WHERE id=?', (row['id'],))
         if 'note' in data:
             note = str(data['note'] or '').strip()[:200] or None
             db.execute('UPDATE reservations SET note=? WHERE id=?', (note, row['id']))
-        return {'ok': True}
+        fresh = db.execute('SELECT confirmed_at FROM reservations WHERE id=?', (row['id'],)).fetchone()
+        return {'ok': True, 'confirmed': bool(fresh[0]), 'confirmed_at': fresh[0]}
 
     if parts[-1:] == ['reschedule'] and len(parts) == 3 and parts[0] == 'reservations' and method == 'POST':
         row = db.execute('SELECT r.*,t.restaurant_id FROM reservations r JOIN dining_tables t ON t.id=r.table_id WHERE r.id=?', (int(parts[1]),)).fetchone()
@@ -523,17 +659,22 @@ def dispatch(path, method, data, user, db):
             own_restaurant(row['restaurant_id'])
         require(row['status'] == 'booked', 409, 'Booking already finalized')
         require(row['start_at'] > now().isoformat(timespec='minutes'), 409, 'Booking has already started')
-        start, end, party = interval(dict(data, party_size=data.get('party_size', row['party_size'])))
+        current = int((dt.datetime.fromisoformat(row['end_at']) - dt.datetime.fromisoformat(row['start_at'])).total_seconds() // 60)
+        start, end, party, minutes = interval(dict(data, duration=data.get('duration', current),
+                                                   party_size=data.get('party_size', row['party_size'])))
         table = int(data.get('table_id') or row['table_id'])
         target = db.execute('SELECT * FROM dining_tables WHERE id=? AND restaurant_id=?', (table, row['restaurant_id'])).fetchone()
         require(target and target['active'], 404, 'Table not found')
         require(party <= target['capacity'], 409, 'Table capacity exceeded')
+        require_duration(db, row['restaurant_id'], minutes)
         require(service_period_for(db, row['restaurant_id'], start, end), 409, 'The restaurant is closed at that time')
         db.execute('BEGIN IMMEDIATE')
         try:
             busy = db.execute("SELECT COUNT(*) FROM reservations WHERE id<>? AND table_id=? AND status IN ('booked','attended','no_show') AND start_at<? AND end_at>?", (row['id'], table, end, start)).fetchone()[0]
             require(not busy, 409, 'Table already booked')
-            db.execute('UPDATE reservations SET start_at=?,end_at=?,table_id=?,party_size=? WHERE id=?', (start, end, table, party, row['id']))
+            # A confirmation was for the old time; the guest has to agree to the new one.
+            db.execute('UPDATE reservations SET start_at=?,end_at=?,table_id=?,party_size=?,confirmed_at=NULL,confirmed_by=NULL WHERE id=?',
+                       (start, end, table, party, row['id']))
             db.commit()
         except BaseException:
             db.rollback()
@@ -608,44 +749,63 @@ def dispatch(path, method, data, user, db):
         day_end = to_utc(dt.datetime.combine(today + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
         rows = shape_rows(db, db.execute(RESERVATION_SELECT + 'WHERE t.restaurant_id=? AND r.start_at<? AND r.end_at>? ORDER BY r.start_at',
                                          (restaurant, day_end, day_start)), restaurant)
-        return {'date': today.isoformat(), 'actions': build_actions(rows)}
+        return {'date': today.isoformat(), 'actions': build_actions(rows), 'done': handled_today(rows)}
 
     if parts == ['insights'] and method == 'GET':
         require(manager, 403, 'Manager access required')
         require(restaurant, 403, 'No restaurant assigned')
-        days = max(7, min(int(data.get('days') or 30), 90))
         off = offset_of(db, restaurant)
         today = local_today(db, restaurant)
-        first = today - dt.timedelta(days=days - 1)
+        first, last = insight_window(data, today)
+        days = (last - first).days + 1
         window_start = to_utc(dt.datetime.combine(first, dt.time(0, 0)), off).isoformat(timespec='minutes')
-        rows = db.execute("SELECT r.start_at,r.status,r.party_size,r.source FROM reservations r JOIN dining_tables t ON t.id=r.table_id WHERE t.restaurant_id=? AND r.start_at>=?",
-                          (restaurant, window_start)).fetchall()
-        series, totals, sources = {}, {'bookings': 0, 'attended': 0, 'no_shows': 0, 'cancelled': 0}, {}
-        bands = [{'band': '1-2', 'low': 1, 'high': 2, 'bookings': 0, 'no_shows': 0},
-                 {'band': '3-4', 'low': 3, 'high': 4, 'bookings': 0, 'no_shows': 0},
-                 {'band': '5-6', 'low': 5, 'high': 6, 'bookings': 0, 'no_shows': 0},
-                 {'band': '7+', 'low': 7, 'high': 20, 'bookings': 0, 'no_shows': 0}]
+        window_end = to_utc(dt.datetime.combine(last + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
+        rows = db.execute("SELECT r.start_at,r.status,r.party_size,r.source FROM reservations r JOIN dining_tables t ON t.id=r.table_id "
+                          "WHERE t.restaurant_id=? AND r.start_at>=? AND r.start_at<?", (restaurant, window_start, window_end)).fetchall()
+        # Every day in the window is a point on the line, even when nothing was booked.
+        series = {(first + dt.timedelta(days=index)).isoformat():
+                  {'date': (first + dt.timedelta(days=index)).isoformat(), 'bookings': 0, 'attended': 0, 'no_shows': 0, 'guests': 0}
+                  for index in range(days)}
+        totals = {'bookings': 0, 'guests': 0, 'attended': 0, 'no_shows': 0, 'cancelled': 0, 'completed': 0}
+        sources = {}
+        bands = [{'band': '1-2', 'low': 1, 'high': 2}, {'band': '3-4', 'low': 3, 'high': 4},
+                 {'band': '5-6', 'low': 5, 'high': 6}, {'band': '7+', 'low': 7, 'high': 20}]
+        for band in bands:
+            band.update({'bookings': 0, 'completed': 0, 'no_shows': 0})
         for row in rows:
             day = to_local(row['start_at'], off).date().isoformat()
-            slot = series.setdefault(day, {'date': day, 'bookings': 0, 'no_shows': 0})
+            slot = series.setdefault(day, {'date': day, 'bookings': 0, 'attended': 0, 'no_shows': 0, 'guests': 0})
             slot['bookings'] += 1
+            slot['guests'] += row['party_size']
             totals['bookings'] += 1
+            totals['guests'] += row['party_size']
             sources[row['source']] = sources.get(row['source'], 0) + 1
+            completed = row['status'] in ('attended', 'no_show')
             if row['status'] == 'no_show':
                 slot['no_shows'] += 1
                 totals['no_shows'] += 1
             elif row['status'] == 'attended':
+                slot['attended'] += 1
                 totals['attended'] += 1
             elif row['status'] == 'cancelled':
                 totals['cancelled'] += 1
             for band in bands:
                 if band['low'] <= row['party_size'] <= band['high']:
                     band['bookings'] += 1
+                    if completed:
+                        band['completed'] += 1
                     if row['status'] == 'no_show':
                         band['no_shows'] += 1
-        return {'days': days, 'from': first.isoformat(), 'to': today.isoformat(),
-                'series': [series[k] for k in sorted(series)], 'totals': totals,
-                'sources': [{'source': k, 'count': v} for k, v in sorted(sources.items())],
+        totals['completed'] = totals['attended'] + totals['no_shows']
+        totals['no_show_rate'] = totals['no_shows'] / totals['completed'] if totals['completed'] else None
+        totals['cancel_rate'] = totals['cancelled'] / totals['bookings'] if totals['bookings'] else None
+        for band in bands:
+            band['rate'] = band['no_shows'] / band['completed'] if band['completed'] else None
+        return {'days': days, 'from': first.isoformat(), 'to': last.isoformat(),
+                'series': [series[key] for key in sorted(series)], 'totals': totals,
+                'sources': [{'source': key, 'count': value,
+                             'share': value / totals['bookings'] if totals['bookings'] else 0}
+                            for key, value in sorted(sources.items())],
                 'party_bands': bands, 'rule': guest_rule()}
 
     if parts == ['me', 'records'] and method == 'GET':
@@ -702,6 +862,74 @@ def dispatch(path, method, data, user, db):
         db.execute("UPDATE waitlist_requests SET status='notified' WHERE id=?", (row['id'],))
         return {'ok': True}
 
+    if parts == ['settings'] and method == 'PATCH':
+        require(manager, 403, 'Manager access required')
+        require(restaurant, 403, 'No restaurant assigned')
+        if 'slot_interval_min' in data:
+            try:
+                grid = int(data['slot_interval_min'])
+            except (TypeError, ValueError):
+                raise APIError(400, 'Invalid booking grid')
+            require(grid in GRIDS, 400, 'The booking grid must be 15, 30, 45, 60, 90 or 120 minutes')
+            db.execute('UPDATE restaurants SET slot_interval_min=? WHERE id=?', (grid, restaurant))
+        if 'durations' in data:
+            try:
+                values = sorted({int(value) for value in data['durations']})
+            except (TypeError, ValueError):
+                raise APIError(400, 'Invalid sittings')
+            require(values and set(values) <= set(DURATIONS), 400,
+                    'Sittings must be ' + ', '.join(str(value) for value in DURATIONS) + ' minutes')
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                db.execute('DELETE FROM venue_durations WHERE restaurant_id=?', (restaurant,))
+                for value in values:
+                    db.execute('INSERT INTO venue_durations(restaurant_id,minutes) VALUES(?,?)', (restaurant, value))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        return {'ok': True, 'slot_interval_min': venue_grid(db, restaurant), 'durations': venue_durations(db, restaurant)}
+
+    if parts == ['service-periods'] and method == 'POST':
+        require(manager, 403, 'Manager access required')
+        require(restaurant, 403, 'No restaurant assigned')
+        weekday, label, open_min, close_min = period_fields(data)
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            ensure_free_slot(db, restaurant, weekday, label, open_min, close_min)
+            period_id = db.execute('INSERT INTO service_periods(restaurant_id,weekday,label,open_min,close_min) VALUES(?,?,?,?,?)',
+                                   (restaurant, weekday, label, open_min, close_min)).lastrowid
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        return {'id': period_id, 'service_periods': periods_of(db, restaurant)}
+
+    if len(parts) == 2 and parts[0] == 'service-periods' and method in ('PATCH', 'DELETE'):
+        require(manager, 403, 'Manager access required')
+        row = db.execute('SELECT * FROM service_periods WHERE id=?', (int(parts[1]),)).fetchone()
+        require(row, 404, 'Service period not found')
+        own_restaurant(row['restaurant_id'])
+        merged = dict(row)
+        merged.update({key: data[key] for key in ('weekday', 'label', 'open_min', 'close_min') if key in data})
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if method == 'DELETE':
+                db.execute('DELETE FROM service_periods WHERE id=?', (row['id'],))
+            else:
+                weekday, label, open_min, close_min = period_fields(merged)
+                ensure_free_slot(db, row['restaurant_id'], weekday, label, open_min, close_min, exclude=row['id'])
+                db.execute('UPDATE service_periods SET weekday=?,label=?,open_min=?,close_min=? WHERE id=?',
+                           (weekday, label, open_min, close_min, row['id']))
+            # Shortening or closing a service must not strand a table that is already sold.
+            stranded = bookings_out_of_hours(db, row['restaurant_id'])
+            require(not stranded, 409, f'{stranded} upcoming booking(s) would fall outside these hours. Move them first.')
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        return {'ok': True, 'service_periods': periods_of(db, row['restaurant_id'])}
+
     if parts == ['dashboard']:
         require(manager, 403, 'Manager access required')
         require(restaurant, 403, 'No restaurant assigned')
@@ -715,7 +943,9 @@ def dispatch(path, method, data, user, db):
         result['customers'] = len(guests)
         result['flagged_customers'] = len(flagged_people)
         result['flagged_ratio'] = result['flagged_customers'] / result['customers'] if result['customers'] else 0
-        result['restaurant'] = dict(db.execute('SELECT id,name,address,phone,price_level,utc_offset_min FROM restaurants WHERE id=?', (restaurant,)).fetchone())
+        result['restaurant'] = dict(db.execute('SELECT id,name,address,phone,price_level,utc_offset_min,slot_interval_min FROM restaurants WHERE id=?', (restaurant,)).fetchone())
+        result['durations'] = venue_durations(db, restaurant)
+        result['service_periods'] = periods_of(db, restaurant)
         result['managers'] = [r['name'] for r in db.execute('SELECT name FROM users WHERE restaurant_id=? ORDER BY name', (restaurant,))]
         result['tables'] = [dict(r) for r in db.execute('SELECT id,label,capacity,active FROM dining_tables WHERE restaurant_id=? ORDER BY label', (restaurant,))]
         off = offset_of(db, restaurant)
