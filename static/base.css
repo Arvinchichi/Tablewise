@@ -69,9 +69,14 @@ a { color: var(--accent); }
 /* -------------------------------------------------------------- feedback */
 
 .status { min-height: 0; font-size: 14px; }
+/* A message is an overlay, not a block in the page: showing "Marked confirmed"
+   must not push the content the reader is looking at down and back up again. */
 .status:not(:empty) {
-  margin-bottom: 16px; padding: 10px 14px; border-radius: 8px;
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+  width: max-content; max-width: min(720px, calc(100vw - 32px));
+  z-index: 30; pointer-events: none; margin: 0; padding: 10px 14px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--card);
+  box-shadow: 0 12px 28px rgba(35, 48, 42, .16);
 }
 .status-ok { border-color: #b7d3bd; background: var(--ok-soft); color: var(--ok); }
 .status-error { border-color: #e0b4ab; background: var(--danger-soft); color: var(--danger); }
@@ -159,6 +164,10 @@ tbody tr:hover { background: #fbfaf5; }
 .skeleton-line:nth-child(3) { width: 60%; }
 @keyframes sweep { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 @media (prefers-reduced-motion: reduce) { .skeleton-line { animation: none; } }
+
+/* A region that is waiting on a slow request dims in place; it is never emptied,
+   so the reader keeps their place and the layout does not move. */
+.is-busy { opacity: .55; }
 
 /* ---------------------------------------------------------------- overlay */
 
