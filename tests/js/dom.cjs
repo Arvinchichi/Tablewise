@@ -88,6 +88,7 @@ class Element {
 
   setAttribute(name, value) {
     this.attributes[name] = String(value);
+    if (name === 'class') this.className = String(value);
     if (name === 'id') {
       this.id = String(value);
       this.doc._ids.set(this.id, this);

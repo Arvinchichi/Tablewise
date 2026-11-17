@@ -83,13 +83,13 @@ const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
 (async function main() {
   const failures = [];
   const checks = [
-    { role: 'manager', email: 'manager@demo.test', route: 'today', must: ['Needs you now', 'Table timeline', 'Today bookings'] },
+    { role: 'manager', email: 'manager@demo.test', route: 'today', must: ['Needs you now', 'Table timeline', 'Today bookings', 'Handled today'] },
     { role: 'manager', email: 'manager@demo.test', route: 'bookings', must: ['Every booking'] },
-    { role: 'manager', email: 'manager@demo.test', route: 'insight', must: ['How a guest is marked'] },
-    { role: 'manager', email: 'manager@demo.test', route: 'settings', must: ['Dining tables', 'Waiting list'] },
+    { role: 'manager', email: 'manager@demo.test', route: 'insight', must: ['No-show rate', 'Where bookings come from', 'How a guest is marked', 'Bookings per day'] },
+    { role: 'manager', email: 'manager@demo.test', route: 'settings', must: ['Opening hours', 'Booking rules', 'Dining tables', 'Waiting list'] },
     { role: 'manager', email: 'manager@demo.test', route: 'brief', must: ['PRE-SHIFT BRIEF'] },
     { role: 'customer', email: 'customer@demo.test', route: 'discover', must: ['Next table'] },
-    { role: 'customer', email: 'customer@demo.test', route: 'venue/1', must: ['Jade & Juniper'] },
+    { role: 'customer', email: 'customer@demo.test', route: 'venue/1', must: ['Jade & Juniper', 'Sitting'] },
     { role: 'customer', email: 'customer@demo.test', route: 'mine', must: ['Upcoming', 'Your record'] }
   ];
 
@@ -113,6 +113,8 @@ const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
       if (check.route.startsWith('venue/')) {
         // D15: choosing a slot and a table must open a confirmation step, never book.
         const node = document.getElementById('view');
+        const sittings = collect(node, (item) => item.tagName === 'BUTTON' && /^\d+ min$/.test((item.textContent || '').trim()));
+        if (sittings.length < 2) failures.push('venue: no sitting-length chips (' + sittings.length + ' found)');
         const chip = collect(node, (item) => item.tagName === 'BUTTON' && (item.className || '').includes('slot-chip'))[0];
         if (!chip) {
           failures.push('venue: no time chip to pick');
@@ -145,6 +147,19 @@ const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
         const blocks = collect(document.getElementById('view'), (node) => (node.className || '').includes('tl-block'));
         if (!blocks.length) failures.push('today: timeline rendered no booking blocks');
       }
+      if (check.route === 'insight') {
+        // A line chart without ticks is the bug this check exists for.
+        const ticks = collect(document.getElementById('view'), (node) => (node.className || '').includes('chart-tick'));
+        if (ticks.length < 4) failures.push('insight: chart has ' + ticks.length + ' axis ticks, expected a labelled grid');
+        const slices = collect(document.getElementById('view'), (node) => (node.className || '').includes('slice'));
+        if (!slices.length) failures.push('insight: no pie slices for booking sources');
+      }
+      if (check.route === 'settings') {
+        const periods = collect(document.getElementById('view'), (node) => (node.className || '').includes('period'));
+        if (periods.length < 14) failures.push('settings: only ' + periods.length + ' service periods listed, expected two per weekday');
+        const removes = collect(document.getElementById('view'), (node) => node.tagName === 'BUTTON' && (node.textContent || '').trim() === 'Remove');
+        if (!removes.length) failures.push('settings: service periods cannot be removed');
+      }
       if (check.route === 'bookings') {
         // Opening a booking is the path every outcome goes through; render it for real.
         if (!clickByText(document.getElementById('view'), 'Details')) {
@@ -153,6 +168,7 @@ const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
           for (let tries = 0; tries < 40 && document.getElementById('layer').hidden; tries++) await tick(25);
           const sheet = document.getElementById('layer').textContent;
           if (!sheet.includes('Record an outcome')) failures.push('bookings: detail drawer did not open');
+          if (!sheet.includes('Confirmation')) failures.push('bookings: drawer has no confirmation control');
           else console.log('ok   bookings/detail drawer (' + sheet.length + ' chars)');
         }
       }

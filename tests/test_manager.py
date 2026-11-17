@@ -28,9 +28,14 @@ class ManagerTests(ApiCase):
         self.assertEqual(late['action']['status'], 'attended')
         self.assertTrue(late['advice'])
 
+    def test_to_do_times_are_on_the_venue_clock(self):
+        self.unresolved_booking(table=4)  # 11:30-12:30 local, 03:30-04:30 UTC
+        unresolved = [a for a in self.call('actions', user=self.manager)['actions'] if a['kind'] == 'unresolved'][0]
+        self.assertTrue(unresolved['fact'].startswith('11:30'), 'the manager reads the venue clock, not UTC: ' + unresolved['fact'])
+
     def test_outcomes_can_only_be_recorded_inside_their_window(self):
         started = self.insert("INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(3,6,?,?,2)",
-                              (self.minutes_ago(30), (self.minutes_ago(-60))))
+                              (self.minutes_ago(30), self.minutes_ago(-60)))
         self.expect(409, self.call, 'status', {'id': started, 'status': 'no_show'}, self.manager)
         self.call('status', {'id': started, 'status': 'attended'}, self.manager)
         self.expect(409, self.call, 'status', {'id': started, 'status': 'no_show'}, self.manager)
@@ -77,8 +82,8 @@ class ManagerTests(ApiCase):
         self.assertEqual(data['totals']['bookings'], sum(row['bookings'] for row in data['series']))
         self.assertEqual(data['totals']['bookings'], sum(band['bookings'] for band in data['party_bands']))
         self.assertEqual(data['totals']['no_shows'], 2)
-        self.assertEqual([(row['source'], row['count']) for row in data['sources']],
-                         [('online', data['totals']['bookings'])])
+        self.assertEqual({row['source']: row['count'] for row in data['sources']},
+                         {'online': 3, 'phone': 2, 'walk_in': 1}, 'the demo venue takes bookings from all three channels')
         self.assertEqual(data['rule']['ratio'], 0.3)
 
     def test_waiting_list_requests_can_be_notified(self):
