@@ -112,11 +112,13 @@
 
   const summaryCache = new Map();
 
-  function summaryFor(date, party) {
-    const key = date + '|' + party;
+  function summaryFor(date, party, meal) {
+    const label = meal === 'lunch' ? 'Lunch' : meal === 'dinner' ? 'Dinner' : '';
+    const key = date + '|' + party + '|' + label;
     const hit = summaryCache.get(key);
     if (hit && Date.now() - hit.at < SUMMARY_TTL) return Promise.resolve(hit.data);
-    const query = 'availability/summary?date=' + encodeURIComponent(date) + '&party_size=' + party;
+    const query = 'availability/summary?date=' + encodeURIComponent(date) + '&party_size=' + party
+      + (label ? '&period=' + label : '');
     return TW.api(query).then((payload) => {
       const map = {};
       (payload.restaurants || []).forEach((row) => { map[row.id] = row; });
@@ -178,41 +180,27 @@
 
   function availabilityLine(summary, period) {
     const line = TW.el('p', null, 'venue-avail');
+    const wanted = period === 'lunch' ? 'Lunch' : period === 'dinner' ? 'Dinner' : '';
     if (!summary) {
       line.append(TW.el('span', 'Availability unavailable', 'muted'));
       return line;
     }
+    // The summary is requested for the chosen meal, so "full" means full for that meal.
     if (summary.status !== 'available' || !summary.next_label) {
-      line.append(TW.badge('Full that day', 'warn'));
+      line.append(TW.badge(wanted ? 'No ' + wanted.toLowerCase() + ' table that day' : 'Full that day', 'warn'));
       return line;
     }
-    const service = serviceOf(summary.next_label);
-    const wanted = period === 'lunch' ? 'Lunch' : period === 'dinner' ? 'Dinner' : '';
     if (!wanted) {
       line.append(TW.badge('Next table ' + summary.next_label, 'accent'));
-      line.append(TW.el('span', service + ' service', 'muted'));
+      line.append(TW.el('span', serviceOf(summary.next_label) + ' service', 'muted'));
       return line;
     }
-    if (wanted === service) {
-      line.append(TW.badge('Next ' + wanted.toLowerCase() + ' table ' + summary.next_label, 'accent'));
-      return line;
-    }
-    if (wanted === 'Lunch') {
-      /* The summary returns the earliest slot, so if that slot is dinner there is
-         no lunch table left on the date. The reverse cannot be asserted. */
-      line.append(TW.badge('No lunch table left', 'warn'));
-      line.append(TW.el('span', 'next table ' + summary.next_label + ' (' + service.toLowerCase() + ')', 'muted'));
-      return line;
-    }
-    line.append(TW.badge('Earliest table ' + summary.next_label, 'accent'));
-    line.append(TW.el('span', 'see ' + wanted.toLowerCase() + ' times', 'muted'));
+    line.append(TW.badge('Next ' + wanted.toLowerCase() + ' table ' + summary.next_label, 'accent'));
     return line;
   }
 
-  function availabilityScore(summary, period) {
-    if (!summary || summary.status !== 'available' || !summary.next_label) return 2;
-    if (period === 'lunch' && serviceOf(summary.next_label) !== 'Lunch') return 1;
-    return 0;
+  function availabilityScore(summary) {
+    return summary && summary.status === 'available' && summary.next_label ? 0 : 2;
   }
 
   function venueCard(venue, summary, period) {
@@ -339,7 +327,7 @@
       try {
         const results = await Promise.all([
           TW.api('restaurants?q=' + encodeURIComponent(find.q)),
-          summaryFor(find.date, find.party).catch(() => null)
+          summaryFor(find.date, find.party, find.period).catch(() => null)
         ]);
         venues = (results[0].restaurants || []).slice();
         map = results[1];
@@ -351,7 +339,7 @@
       }
       if (mine !== token) return;
 
-      venues.sort((a, b) => availabilityScore(map && map[a.id], find.period) - availabilityScore(map && map[b.id], find.period));
+      venues.sort((a, b) => availabilityScore(map && map[a.id]) - availabilityScore(map && map[b.id]));
 
       TW.clear(list);
       if (!venues.length) {
