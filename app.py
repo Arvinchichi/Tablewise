@@ -239,11 +239,13 @@ def init_db():
                 db.execute('INSERT INTO service_periods(restaurant_id,weekday,label,open_min,close_min) VALUES(?,?,?,?,?)', (rid, weekday, 'Lunch', lunch[0], lunch[1]))
                 db.execute('INSERT INTO service_periods(restaurant_id,weekday,label,open_min,close_min) VALUES(?,?,?,?,?)', (rid, weekday, 'Dinner', dinner[0], dinner[1]))
         # Seed completed history so the no-show rule is demonstrable (4 outcomes, 2 no-shows).
+        # The channels are mixed so the source breakdown has something to divide.
         today = local_today(db, 1)
-        for i, status in enumerate(['no_show', 'attended', 'no_show', 'attended']):
+        for i, (status, source) in enumerate([('no_show', 'online'), ('attended', 'phone'),
+                                              ('attended', 'walk_in'), ('no_show', 'online')]):
             start = to_utc(dt.datetime.combine(today - dt.timedelta(days=i + 1), dt.time(12, 0)), 480)
             res = db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,status,source) VALUES(1,1,?,?,2,?,?)',
-                             (start.isoformat(timespec='minutes'), (start + dt.timedelta(hours=1)).isoformat(timespec='minutes'), status, 'online')).lastrowid
+                             (start.isoformat(timespec='minutes'), (start + dt.timedelta(hours=1)).isoformat(timespec='minutes'), status, source)).lastrowid
             db.execute('INSERT INTO attendance_records VALUES(?,?,2,?)', (res, status, now().isoformat(timespec='minutes')))
         # Upcoming bookings give each manager dashboard something to act on.
         upcoming = [(2, 2, 1, 1, 18, 0, 90, 'Anniversary — a candle on the table please.', 'online'),
@@ -257,9 +259,9 @@ def init_db():
         # in progress instead of an empty shift. (Seeded rows go through the same
         # service-window trigger as real ones, so this cannot be a 3 a.m. sitting.)
         noon = to_utc(dt.datetime.combine(today, dt.time(12, 0)), 480)
-        db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,note) VALUES(1,3,?,?,4,?)',
+        db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,note,source) VALUES(1,3,?,?,4,?,?)',
                    (noon.isoformat(timespec='minutes'), (noon + dt.timedelta(minutes=90)).isoformat(timespec='minutes'),
-                    'Birthday cake in the walk-in.'))
+                    'Birthday cake in the walk-in.', 'phone'))
         # One booking cancelled today, so the collapsed "handled" list is not empty.
         evening = to_utc(dt.datetime.combine(today, dt.time(19, 0)), 480)
         db.execute("INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,status) VALUES(3,2,?,?,2,'cancelled')",
@@ -371,18 +373,20 @@ def dispatched_action(row, kind, fact, advice, label, status):
             'action': {'label': label, 'status': status}}
 
 
-def build_actions(rows):
+def build_actions(rows, offset_min=0):
     """Ordered to-do list for the current shift, computed from reservation rows.
 
-    A booking the manager already confirmed is not a task any more; it moves to the
+    Stored times are UTC, so the time a manager reads ("12:00") is shifted onto the
+    venue clock. A booking already confirmed is not a task any more; it moves to the
     collapsed "handled" list that `/api/actions` returns separately.
     """
     stamp = now()
+    shift = dt.timedelta(minutes=offset_min)
     late, unresolved, imminent, flagged, large = [], [], [], [], []
     for row in rows:
         guest = row['guest']
         start, end = dt.datetime.fromisoformat(row['start_at']), dt.datetime.fromisoformat(row['end_at'])
-        when = start.strftime('%H:%M')
+        when = (start + shift).strftime('%H:%M')
         if row['status'] != 'booked' or row['confirmed_at']:
             continue
         if end <= stamp:
@@ -553,6 +557,7 @@ def dispatch(path, method, data, user, db):
             if manager and rid != restaurant:
                 continue
             durations = venue_durations(db, rid)
+            require(durations, 409, 'This restaurant has no sittings configured')
             minutes = wanted_duration or (DEFAULT_DURATION if DEFAULT_DURATION in durations else durations[0])
             require_duration(db, rid, minutes)
             # No date given: each venue means "its own today", not the server's.
@@ -749,7 +754,7 @@ def dispatch(path, method, data, user, db):
         day_end = to_utc(dt.datetime.combine(today + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
         rows = shape_rows(db, db.execute(RESERVATION_SELECT + 'WHERE t.restaurant_id=? AND r.start_at<? AND r.end_at>? ORDER BY r.start_at',
                                          (restaurant, day_end, day_start)), restaurant)
-        return {'date': today.isoformat(), 'actions': build_actions(rows), 'done': handled_today(rows)}
+        return {'date': today.isoformat(), 'actions': build_actions(rows, off), 'done': handled_today(rows)}
 
     if parts == ['insights'] and method == 'GET':
         require(manager, 403, 'Manager access required')
@@ -960,7 +965,7 @@ def dispatch(path, method, data, user, db):
                            'guests': sum(r['party_size'] for r in today_rows),
                            'seats_total': seats_total,
                            'seats_used': sum(r['party_size'] for r in today_rows),
-                           'pending': len(build_actions(today_rows)),
+                           'pending': len(build_actions(today_rows, off)),
                            'periods': periods}
         result['rule'] = guest_rule()
         return result
@@ -982,7 +987,7 @@ def application(env, start_response):
             body = (ROOT / 'static' / name).read_bytes()
             start_response('200 OK', [('Content-Type', mime + '; charset=utf-8'), ('X-Content-Type-Options', 'nosniff')])
             return [body]
-        require(method in ('GET', 'POST', 'PATCH'), 405, 'Method not allowed')
+        require(method in ('GET', 'POST', 'PATCH', 'DELETE'), 405, 'Method not allowed')
         if method != 'GET':
             require(env.get('HTTP_X_REQUESTED_WITH') == 'TableWise', 403, 'Missing request header')
             size = int(env.get('CONTENT_LENGTH') or 0)
