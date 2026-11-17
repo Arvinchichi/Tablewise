@@ -1,12 +1,1116 @@
-/* Diner experience: discovery, venue page, booking confirmation, my bookings. */
+/* Diner experience: discover, venue page, booking confirmation, my bookings.
+   Search and booking are separate steps: nothing is written to the database
+   until the guest confirms inside the drawer. */
 (function () {
   'use strict';
+
+  const DURATION = 90;           // every slot the API offers is a 90-minute sitting
+  const SUMMARY_TTL = 60000;     // 60s cache for the per-date availability summary
+  const PERIODS = [
+    { value: 'any', label: 'Any' },
+    { value: 'lunch', label: 'Lunch' },
+    { value: 'dinner', label: 'Dinner' }
+  ];
+  const DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const FULL_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+  const pad2 = (value) => String(value).padStart(2, '0');
+
+  function todayIso() {
+    return TW.isoLocal(new Date());
+  }
+
+  /* Local noon of today + n days, so a daylight-saving edge cannot move the date. */
+  function dateAt(days) {
+    const date = new Date();
+    date.setHours(12, 0, 0, 0);
+    date.setDate(date.getDate() + days);
+    return date;
+  }
+
+  function guests(count) {
+    return count + (count === 1 ? ' guest' : ' guests');
+  }
+
+  function partySize(raw, fallback) {
+    const value = parseInt(raw, 10);
+    if (!value || value < 1) return fallback || 2;
+    return Math.min(value, 20);
+  }
+
+  function clockOf(minutes) {
+    return pad2(Math.floor(minutes / 60)) + ':' + pad2(minutes % 60);
+  }
+
+  /* The diner UI is English only, so day/month names are spelled out here
+     instead of relying on the browser locale (which may be any language). */
+  const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  /* Relative day for today/tomorrow/yesterday, otherwise "Mon 16 Nov". */
+  function dayLabelAt(iso) {
+    const when = TW.asDate(iso);
+    const today = new Date();
+    if (TW.sameDay(when, today)) return 'Today';
+    if (TW.sameDay(when, new Date(today.getTime() + 86400000))) return 'Tomorrow';
+    if (TW.sameDay(when, new Date(today.getTime() - 86400000))) return 'Yesterday';
+    return WEEKDAYS[when.getDay()] + ' ' + when.getDate() + ' ' + MONTHS[when.getMonth()];
+  }
+
+  function stampAt(iso) {
+    return dayLabelAt(iso) + ' · ' + TW.clock(iso);
+  }
+
+  /* The API speaks in "YYYY-MM-DD"; noon keeps the calendar date stable. */
+  function dateLabel(isoDay) {
+    return dayLabelAt(isoDay + 'T12:00');
+  }
+
+  function serviceOf(label) {
+    if (!label) return '';
+    return Number(label.slice(0, 2)) < 17 ? 'Lunch' : 'Dinner';
+  }
+
+  /* 0 = Monday, matching the service_periods.weekday column. */
+  function weekdayOf(isoDay) {
+    const date = new Date(isoDay + 'T12:00:00');
+    return (date.getDay() + 6) % 7;
+  }
+
+  function statusText(status) {
+    if (status === 'attended') return 'Attended';
+    if (status === 'no_show') return 'No-show';
+    if (status === 'cancelled') return 'Cancelled';
+    return 'Booked';
+  }
+
+  function statusKind(status) {
+    if (status === 'attended') return 'attended';
+    if (status === 'no_show') return 'no-show';
+    if (status === 'cancelled') return 'cancelled';
+    return 'booked';
+  }
+
+  function hashQuery() {
+    const out = {};
+    const tail = location.hash.split('?')[1] || '';
+    tail.split('&').forEach((pair) => {
+      if (!pair) return;
+      const at = pair.indexOf('=');
+      const key = decodeURIComponent(at < 0 ? pair : pair.slice(0, at));
+      const value = at < 0 ? '' : decodeURIComponent(pair.slice(at + 1));
+      out[key] = value;
+    });
+    return out;
+  }
+
+  function errorText(error, fallback) {
+    return (error && error.message) || fallback;
+  }
+
+  /* ------------------------------------------------------- availability summary */
+
+  const summaryCache = new Map();
+
+  function summaryFor(date, party) {
+    const key = date + '|' + party;
+    const hit = summaryCache.get(key);
+    if (hit && Date.now() - hit.at < SUMMARY_TTL) return Promise.resolve(hit.data);
+    const query = 'availability/summary?date=' + encodeURIComponent(date) + '&party_size=' + party;
+    return TW.api(query).then((payload) => {
+      const map = {};
+      (payload.restaurants || []).forEach((row) => { map[row.id] = row; });
+      summaryCache.set(key, { at: Date.now(), data: map });
+      return map;
+    });
+  }
+
+  function forgetSummary() {
+    summaryCache.clear();
+  }
+
+  /* -------------------------------------------------------------- chip groups */
+
+  /* options: { id, label, items: [{value,label}], value, onPick }. The returned
+     block exposes sync(value) so a caller can repaint pressed states. */
+  function chipGroup(options) {
+    const block = TW.el('div', null, 'filter-block');
+    block.append(TW.el('span', options.label, 'filter-label', { id: options.id }));
+    const group = TW.el('div', null, 'chip-group', { role: 'group', 'aria-labelledby': options.id });
+    const buttons = [];
+    options.items.forEach((item) => {
+      const node = TW.button(item.label, 'chip', () => options.onPick(item.value));
+      node.dataset.value = item.value;
+      buttons.push(node);
+      group.append(node);
+    });
+    block.append(group);
+    block.sync = function (next) {
+      buttons.forEach((node) => {
+        const on = node.dataset.value === String(next);
+        node.setAttribute('aria-pressed', on ? 'true' : 'false');
+        node.classList.toggle('chip-on', on);
+      });
+    };
+    block.sync(options.value);
+    return block;
+  }
+
+  function dateChoices() {
+    const items = [];
+    for (let shift = 0; shift < 4; shift++) {
+      const date = dateAt(shift);
+      const label = shift === 0 ? 'Today'
+        : shift === 1 ? 'Tomorrow'
+          : WEEKDAYS[date.getDay()] + ' ' + date.getDate() + ' ' + MONTHS[date.getMonth()];
+      items.push({ value: TW.isoLocal(date), label: label });
+    }
+    return items;
+  }
+
+  /* ------------------------------------------------------------------ discover */
+
+  const find = { party: 2, date: todayIso(), period: 'any', q: '' };
+
+  function venueHref(venueId) {
+    return '#/venue/' + venueId + '?party=' + find.party + '&date=' + find.date + '&period=' + find.period;
+  }
+
+  function availabilityLine(summary, period) {
+    const line = TW.el('p', null, 'venue-avail');
+    if (!summary) {
+      line.append(TW.el('span', 'Availability unavailable', 'muted'));
+      return line;
+    }
+    if (summary.status !== 'available' || !summary.next_label) {
+      line.append(TW.badge('Full that day', 'warn'));
+      return line;
+    }
+    const service = serviceOf(summary.next_label);
+    const wanted = period === 'lunch' ? 'Lunch' : period === 'dinner' ? 'Dinner' : '';
+    if (!wanted) {
+      line.append(TW.badge('Next table ' + summary.next_label, 'accent'));
+      line.append(TW.el('span', service + ' service', 'muted'));
+      return line;
+    }
+    if (wanted === service) {
+      line.append(TW.badge('Next ' + wanted.toLowerCase() + ' table ' + summary.next_label, 'accent'));
+      return line;
+    }
+    if (wanted === 'Lunch') {
+      /* The summary returns the earliest slot, so if that slot is dinner there is
+         no lunch table left on the date. The reverse cannot be asserted. */
+      line.append(TW.badge('No lunch table left', 'warn'));
+      line.append(TW.el('span', 'next table ' + summary.next_label + ' (' + service.toLowerCase() + ')', 'muted'));
+      return line;
+    }
+    line.append(TW.badge('Earliest table ' + summary.next_label, 'accent'));
+    line.append(TW.el('span', 'see ' + wanted.toLowerCase() + ' times', 'muted'));
+    return line;
+  }
+
+  function availabilityScore(summary, period) {
+    if (!summary || summary.status !== 'available' || !summary.next_label) return 2;
+    if (period === 'lunch' && serviceOf(summary.next_label) !== 'Lunch') return 1;
+    return 0;
+  }
+
+  function venueCard(venue, summary, period) {
+    const card = TW.el('a', null, 'venue-card', { href: venueHref(venue.id) });
+    const top = TW.el('div', null, 'venue-card-head');
+    top.append(TW.el('h3', venue.name));
+    if (venue.price_level) top.append(TW.el('span', venue.price_level, 'price'));
+    card.append(top);
+    const meta = [venue.cuisine, venue.location].filter(Boolean).join(' · ');
+    if (meta) card.append(TW.el('p', meta, 'venue-meta'));
+    if (venue.address) card.append(TW.el('p', venue.address, 'venue-address'));
+    if (venue.description) card.append(TW.el('p', venue.description, 'venue-desc'));
+    card.append(availabilityLine(summary, period));
+    return card;
+  }
+
+  function partySelect(id, value, onChange) {
+    const select = TW.el('select', null, null, { id: id });
+    for (let size = 1; size <= 12; size++) {
+      select.append(TW.el('option', size + (size === 1 ? ' guest' : ' guests'), null, { value: String(size) }));
+    }
+    select.value = String(value);
+    select.addEventListener('change', () => onChange(partySize(select.value)));
+    return select;
+  }
+
+  async function discoverView(view) {
+    if (find.date < todayIso()) find.date = todayIso();
+    TW.clear(view);
+
+    const head = TW.el('header', null, 'page-head');
+    head.append(TW.el('p', 'FIND A TABLE', 'eyebrow'));
+    head.append(TW.el('h1', 'A seat for every occasion.'));
+    head.append(TW.el('p', 'Pick who is coming and when. Each card shows the earliest table we can hold, live from the book.', 'muted'));
+    view.append(head);
+
+    const filters = TW.el('section', null, 'panel filter-panel', { 'aria-label': 'Search a table' });
+    const grid = TW.el('div', null, 'filter-grid filter-grid-split');
+    filters.append(grid);
+
+    const partyField = TW.field('Party size', partySelect('find-party', find.party, (value) => {
+      find.party = value;
+      refresh();
+    }));
+    partyField.classList.add('span-3');
+    grid.append(partyField);
+
+    const dateBlock = chipGroup({
+      id: 'find-date-label',
+      label: 'Date',
+      items: dateChoices(),
+      value: find.date,
+      onPick: (value) => {
+        find.date = value;
+        dateInput.value = value;
+        dateBlock.sync(value);
+        refresh();
+      }
+    });
+    dateBlock.classList.add('span-6');
+    grid.append(dateBlock);
+
+    const dateInput = TW.el('input', null, null, { id: 'find-date', type: 'date', value: find.date });
+    dateInput.addEventListener('change', () => {
+      if (!dateInput.value) { dateInput.value = find.date; return; }
+      find.date = dateInput.value;
+      dateBlock.sync(find.date);
+      refresh();
+    });
+    const whenField = TW.field('Another date', dateInput);
+    whenField.classList.add('span-3');
+    grid.append(whenField);
+
+    const search = TW.el('input', null, null, {
+      id: 'find-search', type: 'search', value: find.q,
+      placeholder: 'Name, cuisine or area', autocomplete: 'off'
+    });
+    let debounce = null;
+    search.addEventListener('input', () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => {
+        find.q = search.value.trim();
+        refresh();
+      }, 250);
+    });
+    const searchField = TW.field('Search', search);
+    searchField.classList.add('span-6');
+    grid.append(searchField);
+
+    const periodBlock = chipGroup({
+      id: 'find-period-label',
+      label: 'Meal',
+      items: PERIODS,
+      value: find.period,
+      onPick: (value) => {
+        find.period = value;
+        periodBlock.sync(value);
+        refresh();
+      }
+    });
+    periodBlock.classList.add('span-6');
+    grid.append(periodBlock);
+
+    const count = TW.el('p', null, 'result-count muted', { role: 'status' });
+    const list = TW.el('div', null, 'venue-grid grid grid-2');
+    TW.append(view, filters, count, list);
+
+    function clearFilters() {
+      find.q = '';
+      find.period = 'any';
+      search.value = '';
+      periodBlock.sync('any');
+      refresh();
+    }
+
+    let token = 0;
+
+    async function refresh() {
+      const mine = ++token;
+      TW.clear(list).append(TW.skeleton(4));
+      count.textContent = '';
+      let venues;
+      let map;
+      try {
+        const results = await Promise.all([
+          TW.api('restaurants?q=' + encodeURIComponent(find.q)),
+          summaryFor(find.date, find.party).catch(() => null)
+        ]);
+        venues = (results[0].restaurants || []).slice();
+        map = results[1];
+      } catch (error) {
+        if (mine !== token) return;
+        TW.clear(list).append(TW.emptyState('Could not load restaurants', errorText(error, 'Please try again.'),
+          TW.button('Try again', 'btn btn-primary', refresh)));
+        return;
+      }
+      if (mine !== token) return;
+
+      venues.sort((a, b) => availabilityScore(map && map[a.id], find.period) - availabilityScore(map && map[b.id], find.period));
+
+      TW.clear(list);
+      if (!venues.length) {
+        count.textContent = '';
+        const detail = find.q
+          ? 'Nothing matched "' + find.q + '". Try a cuisine or an area instead.'
+          : 'No restaurants are listed yet.';
+        list.append(TW.emptyState('No restaurants match', detail, TW.button('Clear filters', 'btn btn-quiet', clearFilters)));
+        return;
+      }
+      count.textContent = venues.length + (venues.length === 1 ? ' restaurant' : ' restaurants') + ' on ' + dateLabel(find.date);
+      venues.forEach((venue) => list.append(venueCard(venue, map && map[venue.id], find.period)));
+    }
+
+    refresh();
+  }
+
+  /* --------------------------------------------------------------- venue page */
+
+  async function venueView(view, params) {
+    const id = parseInt(params[0], 10);
+    TW.clear(view);
+    if (!id) {
+      view.append(TW.emptyState('Restaurant not found', 'Pick a restaurant from the list.',
+        TW.button('Find a table', 'btn btn-primary', () => TW.go('discover'))));
+      return;
+    }
+
+    const query = hashQuery();
+    const state = {
+      id: id,
+      party: partySize(query.party, 2),
+      date: query.date || todayIso(),
+      period: PERIODS.some((item) => item.value === query.period) ? query.period : 'any',
+      restaurant: {},
+      periods: [],
+      slots: [],
+      selected: null,
+      selectedLabel: null,
+      paint: null
+    };
+
+    const root = TW.el('div', null, 'venue-page');
+    const back = TW.el('a', 'Find a table', 'back-link', { href: '#/discover' });
+    const headHost = TW.el('div', null, 'venue-head');
+    const slotHost = TW.el('div', null, 'venue-slot');
+    const results = TW.el('div', null, 'venue-results', { 'aria-label': 'Availability results', tabindex: '-1' });
+    TW.append(root, back, headHost, slotHost, results);
+    view.append(root);
+
+    function offsetMinutes() {
+      const offset = state.restaurant && state.restaurant.utc_offset_min;
+      return typeof offset === 'number' ? offset : 0;
+    }
+
+    /* Venue-local calendar date of a UTC instant, regardless of the browser zone. */
+    function venueDateOf(iso) {
+      const shifted = new Date(TW.asDate(iso).getTime() + offsetMinutes() * 60000);
+      return shifted.getUTCFullYear() + '-' + pad2(shifted.getUTCMonth() + 1) + '-' + pad2(shifted.getUTCDate());
+    }
+
+    /* Minutes after local midnight, which is what the waitlist endpoint expects. */
+    function venueMinutesOf(iso) {
+      const stamp = Math.floor(TW.asDate(iso).getTime() / 60000) + offsetMinutes();
+      return ((stamp % 1440) + 1440) % 1440;
+    }
+
+    function hoursList() {
+      const byDay = [[], [], [], [], [], [], []];
+      state.periods.forEach((period) => {
+        const index = Number(period.weekday);
+        if (byDay[index]) byDay[index].push(period);
+      });
+      const signature = byDay.map((dayPeriods) => dayPeriods
+        .slice()
+        .sort((a, b) => a.open_min - b.open_min)
+        .map((period) => clockOf(period.open_min) + '–' + clockOf(period.close_min))
+        .join(' · '));
+      const groups = [];
+      let start = 0;
+      for (let index = 1; index <= 7; index++) {
+        if (index === 7 || signature[index] !== signature[start]) {
+          groups.push({ from: start, to: index - 1, value: signature[start] });
+          start = index;
+        }
+      }
+      const wrap = TW.el('div', null, 'hours');
+      groups.forEach((group) => {
+        const row = TW.el('div', null, 'hours-row');
+        const label = group.from === group.to
+          ? DAY_NAMES[group.from]
+          : DAY_NAMES[group.from] + '–' + DAY_NAMES[group.to];
+        row.append(TW.el('span', label, 'hours-days'));
+        row.append(TW.el('span', group.value || 'Closed', group.value ? 'hours-time' : 'hours-time is-closed'));
+        wrap.append(row);
+      });
+      return wrap;
+    }
+
+    function renderHead() {
+      const venue = state.restaurant || {};
+      TW.clear(headHost);
+      const panel = TW.el('section', null, 'panel venue-header');
+      panel.append(TW.el('p', 'RESTAURANT', 'eyebrow'));
+      panel.append(TW.el('h1', venue.name || 'Restaurant'));
+      const meta = [venue.cuisine, venue.location, venue.price_level].filter(Boolean).join(' · ');
+      if (meta) panel.append(TW.el('p', meta, 'venue-meta'));
+      if (venue.description) panel.append(TW.el('p', venue.description, 'venue-desc'));
+
+      const facts = TW.el('dl', null, 'venue-facts');
+      if (venue.address) {
+        facts.append(TW.el('dt', 'Address'), TW.el('dd', venue.address));
+      }
+      if (venue.phone) {
+        const cell = TW.el('dd');
+        cell.append(TW.el('a', venue.phone, 'venue-phone', { href: 'tel:' + String(venue.phone).replace(/[^+0-9]/g, '') }));
+        facts.append(TW.el('dt', 'Phone'), cell);
+      }
+      panel.append(facts);
+      panel.append(TW.el('h2', 'Opening hours'), hoursList());
+      headHost.append(panel);
+    }
+
+    function waitlistBlock(day, from, to, intro) {
+      const wrap = TW.el('div', null, 'waitlist');
+      wrap.append(TW.el('h3', 'Notify me when a table opens'));
+      wrap.append(TW.el('p', intro + ' This does not hold a table.', 'muted'));
+      const note = TW.el('textarea', null, null, { id: 'waitlist-note', rows: '2', maxlength: '200' });
+      const send = TW.button('Notify me', 'btn');
+      const row = TW.el('div', null, 'actions', { role: 'group', 'aria-label': 'Notification request' });
+      row.append(send);
+      wrap.append(TW.field('Anything we should know? (optional)', note), row);
+      send.addEventListener('click', async () => {
+        send.disabled = true;
+        send.setAttribute('aria-disabled', 'true');
+        try {
+          const result = await TW.api('waitlist', {
+            restaurant_id: state.id,
+            date: day,
+            from_min: from,
+            to_min: to,
+            party_size: state.party,
+            note: note.value.trim()
+          }, 'POST');
+          TW.clear(wrap);
+          wrap.append(TW.el('h3', 'Request sent'));
+          wrap.append(TW.el('p', result.note || 'We will let you know if a table opens. This does not hold a table.', 'policy'));
+          wrap.append(TW.el('p', 'Window: ' + clockOf(from) + '–' + clockOf(to) + ' on ' + dateLabel(day) + '.', 'muted'));
+          TW.notify('Notification request sent', 'ok');
+        } catch (error) {
+          TW.notify(errorText(error, 'Could not send that request'), 'error');
+          send.disabled = false;
+          send.setAttribute('aria-disabled', 'false');
+        }
+      });
+      return wrap;
+    }
+
+    function renderResults(data) {
+      const panel = TW.el('section', null, 'panel results-panel');
+      const when = (state.selectedLabel || TW.clock(state.selected)) + ' on ' + dateLabel(venueDateOf(state.selected));
+      TW.clear(results).append(panel);
+
+      if (!data.open) {
+        panel.append(TW.el('h2', 'Closed at that time'));
+        panel.append(TW.el('p', 'The kitchen is not serving at ' + when + '. The opening hours above show when it is.', 'muted'));
+        panel.append(candidates(data, 'Next available times'));
+        panel.append(waitlistBlock(venueDateOf(state.selected), Math.max(0, venueMinutesOf(state.selected) - 60),
+          Math.min(1440, venueMinutesOf(state.selected) + 60),
+          'We will let you know if a table frees up between ' + clockOf(Math.max(0, venueMinutesOf(state.selected) - 60)) + ' and ' + clockOf(Math.min(1440, venueMinutesOf(state.selected) + 60)) + ' on ' + dateLabel(venueDateOf(state.selected)) + '.'));
+        return;
+      }
+
+      const tables = data.tables || [];
+      if (!tables.length) {
+        panel.append(TW.el('h2', 'No table free at ' + (state.selectedLabel || TW.clock(state.selected))));
+        panel.append(TW.el('p', 'Every table that fits ' + guests(state.party) + ' is taken for that sitting. The times below are checked live.', 'muted'));
+        panel.append(candidates(data, 'Try a nearby time'));
+        panel.append(waitlistBlock(venueDateOf(state.selected), Math.max(0, venueMinutesOf(state.selected) - 60),
+          Math.min(1440, venueMinutesOf(state.selected) + 60),
+          'We will let you know if a table frees up between ' + clockOf(Math.max(0, venueMinutesOf(state.selected) - 60)) + ' and ' + clockOf(Math.min(1440, venueMinutesOf(state.selected) + 60)) + ' on ' + dateLabel(venueDateOf(state.selected)) + '.'));
+        return;
+      }
+
+      panel.append(TW.el('h2', 'Choose a table'));
+      panel.append(TW.el('p', tables.length + (tables.length === 1 ? ' table is' : ' tables are') + ' free at '
+        + (state.selectedLabel || TW.clock(state.selected)) + ' for ' + guests(state.party) + '.', 'muted'));
+      const grid = TW.el('div', null, 'grid grid-3 table-grid', { role: 'group', 'aria-label': 'Tables free at ' + when });
+      tables.forEach((table) => {
+        const card = TW.el('button', null, 'table-card', {
+          type: 'button',
+          'aria-label': 'Table ' + table.label + ', seats ' + table.capacity + '. Review this table.'
+        });
+        card.append(TW.el('span', table.label, 'table-label'));
+        card.append(TW.el('span', 'Seats ' + table.capacity, 'table-seats'));
+        card.append(TW.el('span', 'Review booking', 'table-cta'));
+        card.addEventListener('click', () => openConfirm(table));
+        grid.append(card);
+      });
+      panel.append(grid);
+      panel.append(TW.el('p', 'You confirm the details on the next step. Nothing is booked yet.', 'muted note-line'));
+    }
+
+    function candidates(data, title) {
+      const block = TW.el('div', null, 'candidates');
+      let list;
+      if (data.nearby && data.nearby.length) {
+        list = data.nearby.map((item) => ({ start_at: item.start_at, label: item.label }));
+      } else {
+        list = (data.next_slots || []).map((iso) => ({ start_at: iso, label: '' }));
+      }
+      if (!list.length) {
+        block.append(TW.el('p', 'No other times are free that day. Try another date, or ask us to notify you below.', 'muted'));
+        return block;
+      }
+      block.append(TW.el('h3', title));
+      const row = TW.el('div', null, 'chip-group', { role: 'group', 'aria-label': title });
+      list.forEach((item) => {
+        const label = item.label || (dateLabel(venueDateOf(item.start_at)) + ' ' + TW.clock(item.start_at));
+        row.append(TW.button(label, 'chip', () => pickCandidate(item)));
+      });
+      block.append(row);
+      return block;
+    }
+
+    async function pickCandidate(item) {
+      state.selected = item.start_at;
+      /* The nearby label ("Wed 13:00") already carries a weekday, so the chosen
+         line rebuilds the day from the timestamp instead of repeating it. */
+      state.selectedLabel = '';
+      if (venueDateOf(item.start_at) !== state.date) {
+        state.date = venueDateOf(item.start_at);
+        await refreshDetail();
+        state.selected = item.start_at;
+        state.selectedLabel = '';
+      }
+      if (state.paint) state.paint();
+      checkAvailability();
+    }
+
+    function openConfirm(table) {
+      const venue = state.restaurant || {};
+      const chosenDay = venueDateOf(state.selected);
+      const chosenClock = state.selectedLabel || TW.clock(state.selected);
+      const body = TW.el('div', null, 'stack confirm');
+      const facts = TW.el('dl', null, 'confirm-facts');
+      const fact = (term, value) => {
+        facts.append(TW.el('dt', term), TW.el('dd', value));
+      };
+      fact('Restaurant', venue.name || 'Restaurant');
+      fact('When', dateLabel(chosenDay) + ' · ' + chosenClock);
+      fact('Table', table.label + ' · seats ' + table.capacity);
+      fact('Party', guests(state.party));
+      body.append(facts);
+
+      const note = TW.el('textarea', null, null, { id: 'confirm-note', rows: '3', maxlength: '200' });
+      body.append(TW.field('Note for the restaurant (optional)', note,
+        'Occasions, allergies or a seating preference. Up to 200 characters.'));
+      body.append(TW.el('p', 'Free cancellation until the start time. Cancel from My bookings before the table starts.', 'policy'));
+
+      const actions = TW.el('div', null, 'dialog-actions confirm-actions', { role: 'group', 'aria-label': 'Confirm booking' });
+      const confirm = TW.button('Confirm booking', 'btn btn-primary');
+      const abandon = TW.button('Not yet', 'btn btn-quiet', TW.closeLayer);
+      TW.append(actions, abandon, confirm);
+      body.append(actions);
+
+      confirm.addEventListener('click', async () => {
+        confirm.disabled = true;
+        confirm.setAttribute('aria-disabled', 'true');
+        try {
+          await TW.api('reservations', {
+            table_id: table.id,
+            start_at: state.selected,
+            duration: DURATION,
+            party_size: state.party,
+            note: note.value.trim()
+          }, 'POST');
+          forgetSummary();
+          TW.closeLayer();
+          TW.notify('Table booked', 'ok');
+          TW.go('#/mine');
+        } catch (error) {
+          TW.notify(errorText(error, 'Could not book that table'), 'error');
+          confirm.disabled = false;
+          confirm.setAttribute('aria-disabled', 'false');
+        }
+      });
+
+      TW.drawer('Confirm your table', body);
+      confirm.focus();
+    }
+
+    function renderSlots() {
+      TW.clear(slotHost);
+      const panel = TW.el('section', null, 'panel slot-panel');
+      panel.append(TW.el('h2', 'Book a table'));
+
+      const controls = TW.el('div', null, 'filter-grid slot-controls');
+      controls.append(TW.field('Party size', partySelect('venue-party', state.party, (value) => {
+        state.party = value;
+        refreshDetail();
+      })));
+      const dateInput = TW.el('input', null, null, { id: 'venue-date', type: 'date', value: state.date });
+      dateInput.addEventListener('change', () => {
+        if (!dateInput.value) { dateInput.value = state.date; return; }
+        state.date = dateInput.value;
+        refreshDetail();
+      });
+      controls.append(TW.field('Date', dateInput));
+      const periodBlock = chipGroup({
+        id: 'venue-period-label',
+        label: 'Meal',
+        items: PERIODS,
+        value: state.period,
+        onPick: (value) => {
+          state.period = value;
+          periodBlock.sync(value);
+          paintSlots();
+        }
+      });
+      controls.append(periodBlock);
+      panel.append(controls);
+
+      const strip = TW.el('div', null, 'slot-strip', { role: 'group', 'aria-label': 'Available times on ' + dateLabel(state.date) });
+      const empty = TW.el('p', null, 'muted slot-empty');
+      const actions = TW.el('div', null, 'venue-actions');
+      TW.append(panel, strip, empty, actions);
+      slotHost.append(panel);
+      state.paint = paintSlots;
+      paintSlots();
+
+      function visibleSlots() {
+        if (state.period === 'any') return state.slots;
+        const wanted = state.period === 'lunch' ? 'Lunch' : 'Dinner';
+        return state.slots.filter((slot) => serviceOf(slot.label) === wanted);
+      }
+
+      function paintActions() {
+        TW.clear(actions);
+        if (!state.slots.length) {
+          actions.style.display = 'none';
+          return;
+        }
+        actions.style.display = '';
+        const chosen = TW.el('p', null, 'chosen');
+        if (state.selected) {
+          chosen.append(TW.el('strong', dateLabel(venueDateOf(state.selected)) + ' · ' + (state.selectedLabel || TW.clock(state.selected))));
+          chosen.append(TW.el('span', ' · ' + guests(state.party), 'muted'));
+        } else {
+          chosen.append(TW.el('span', 'Choose a time above.', 'muted'));
+        }
+        const check = TW.button('Check availability', 'btn btn-primary');
+        check.setAttribute('aria-disabled', state.selected ? 'false' : 'true');
+        check.addEventListener('click', () => {
+          if (!state.selected) {
+            TW.notify('Choose a time first, then check availability.', 'error');
+            const first = strip.querySelector('button');
+            if (first) first.focus();
+            return;
+          }
+          checkAvailability();
+        });
+        actions.append(chosen, check);
+      }
+
+      function dayHasService() {
+        const weekday = weekdayOf(state.date);
+        return state.periods.some((period) => Number(period.weekday) === weekday);
+      }
+
+      function paintSlots() {
+        TW.clear(strip);
+        if (!state.slots.length) {
+          empty.hidden = false;
+          empty.textContent = dayHasService()
+            ? 'No tables left on ' + dateLabel(state.date) + ' for ' + guests(state.party) + '.'
+            : 'No service on this date.';
+          paintActions();
+          TW.clear(results).append(noSlotPanel());
+          return;
+        }
+        let list = visibleSlots();
+        if (!list.length) {
+          empty.hidden = false;
+          empty.textContent = 'No ' + state.period + ' times left on ' + dateLabel(state.date) + '. Showing every remaining time.';
+          state.period = 'any';
+          periodBlock.sync('any');
+          list = state.slots;
+        } else {
+          empty.hidden = true;
+        }
+        list.forEach((slot) => {
+          const chip = TW.button(slot.label, 'chip slot-chip', () => {
+            state.selected = slot.start_at;
+            state.selectedLabel = slot.label;
+            paintSlots();
+          });
+          const on = slot.start_at === state.selected;
+          chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+          chip.append(TW.el('span', serviceOf(slot.label), 'slot-service'));
+          strip.append(chip);
+        });
+        paintActions();
+      }
+
+      function periodForDate() {
+        const weekday = weekdayOf(state.date);
+        const wanted = state.period === 'lunch' ? 'Lunch' : state.period === 'dinner' ? 'Dinner' : '';
+        const matching = state.periods.filter((period) => Number(period.weekday) === weekday
+          && (!wanted || period.label === wanted));
+        return matching.length ? matching[0] : null;
+      }
+
+      function noSlotPanel() {
+        const panel = TW.el('section', null, 'panel results-panel');
+        const open = dayHasService();
+        panel.append(TW.el('h2', (open ? 'Fully booked on ' : 'Closed on ') + dateLabel(state.date)));
+        panel.append(TW.el('p', open
+          ? 'Every table is taken for ' + guests(state.party) + ' that day. Try another date, or ask us to notify you.'
+          : (state.restaurant.name || 'This restaurant') + ' does not serve on ' + FULL_DAYS[weekdayOf(state.date)] + '. Pick another date below.', 'muted'));
+        panel.append(TW.el('h3', 'Try another date'));
+        const dates = TW.el('div', null, 'chip-group', { role: 'group', 'aria-label': 'Try another date' });
+        [1, 2, 3].forEach((shift) => {
+          const day = TW.isoLocal(dateAt(shift));
+          dates.append(TW.button(dateLabel(day), 'chip', () => {
+            state.date = day;
+            refreshDetail();
+          }));
+        });
+        panel.append(dates);
+        if (!open) return panel;
+        const period = periodForDate();
+        if (!period) return panel;
+        panel.append(waitlistBlock(state.date, period.open_min, period.close_min,
+          'We will let you know if a table frees up for ' + period.label.toLowerCase() + ' (' + clockOf(period.open_min) + '–' + clockOf(period.close_min) + ') on ' + dateLabel(state.date) + '.'));
+        return panel;
+      }
+    }
+
+    async function checkAvailability() {
+      const start = state.selected;
+      TW.clear(results).append(TW.skeleton(4));
+      let data;
+      try {
+        data = await TW.api('availability?restaurant_id=' + state.id
+          + '&start_at=' + encodeURIComponent(start)
+          + '&duration=' + DURATION
+          + '&party_size=' + state.party
+          + '&nearby=1');
+      } catch (error) {
+        TW.clear(results).append(TW.emptyState('Could not check availability', errorText(error, 'Please try again.'),
+          TW.button('Try again', 'btn btn-primary', checkAvailability)));
+        return;
+      }
+      renderResults(data);
+      results.focus();
+    }
+
+    async function loadDetail() {
+      TW.clear(slotHost).append(TW.skeleton(3));
+      TW.clear(results);
+      const detail = await TW.api('restaurants/' + state.id
+        + '?date=' + encodeURIComponent(state.date)
+        + '&party_size=' + state.party);
+      state.restaurant = detail.restaurant || {};
+      state.periods = detail.service_periods || [];
+      state.slots = detail.slots || [];
+      state.selected = null;
+      state.selectedLabel = null;
+      renderHead();
+      renderSlots();
+    }
+
+    async function refreshDetail() {
+      try {
+        await loadDetail();
+      } catch (error) {
+        TW.clear(slotHost).append(TW.emptyState('Could not load this restaurant', errorText(error, 'Please try again.'),
+          TW.button('Try again', 'btn btn-primary', refreshDetail)));
+      }
+    }
+
+    try {
+      await loadDetail();
+    } catch (error) {
+      TW.clear(slotHost).append(TW.emptyState('Could not load this restaurant', errorText(error, 'Please try again.'),
+        TW.button('Try again', 'btn btn-primary', refreshDetail)));
+    }
+  }
+
+  /* -------------------------------------------------------------- calendar file */
+
+  function icsStamp(iso) {
+    const date = iso instanceof Date ? iso : TW.asDate(iso);
+    return date.getUTCFullYear() + pad2(date.getUTCMonth() + 1) + pad2(date.getUTCDate())
+      + 'T' + pad2(date.getUTCHours()) + pad2(date.getUTCMinutes()) + '00Z';
+  }
+
+  function icsText(value) {
+    return String(value || '')
+      .replace(/\\/g, '\\\\')
+      .replace(/;/g, '\\;')
+      .replace(/,/g, '\\,')
+      .replace(/\r?\n/g, '\\n');
+  }
+
+  function downloadCalendar(booking) {
+    try {
+      const lines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//TableWise//Reservations//EN',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        'BEGIN:VEVENT',
+        'UID:tablewise-' + booking.id + '@tablewise.local',
+        'DTSTAMP:' + icsStamp(new Date()),
+        'DTSTART:' + icsStamp(booking.start_at),
+        'DTEND:' + icsStamp(booking.end_at),
+        'SUMMARY:' + icsText('Table for ' + guests(booking.party_size) + ' at ' + booking.restaurant),
+        'LOCATION:' + icsText(booking.restaurant),
+        'DESCRIPTION:' + icsText('Table ' + booking.label + '.' + (booking.note ? ' Note: ' + booking.note : '')),
+        'END:VEVENT',
+        'END:VCALENDAR'
+      ];
+      const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = TW.el('a', null, null, { href: url, download: 'tablewise-' + booking.id + '.ics' });
+      link.style.display = 'none';
+      document.body.append(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      TW.notify('Calendar file downloaded', 'ok');
+    } catch (error) {
+      TW.notify('Could not create the calendar file', 'error');
+    }
+  }
+
+  /* ---------------------------------------------------------------- my bookings */
+
+  async function mineView(view) {
+    TW.clear(view);
+
+    const head = TW.el('header', null, 'page-head');
+    head.append(TW.el('p', 'YOUR BOOKINGS', 'eyebrow'));
+    head.append(TW.el('h1', 'My bookings'));
+    head.append(TW.el('p', 'The rules that apply to your tables, and the record they build over time.', 'muted'));
+    view.append(head);
+
+    let payload;
+    let records;
+    try {
+      const results = await Promise.all([
+        TW.api('reservations').catch((error) => ({ error: error })),
+        TW.api('me/records').catch((error) => ({ error: error }))
+      ]);
+      if (results[0].error) throw results[0].error;
+      payload = results[0];
+      records = results[1].error ? null : results[1];
+    } catch (error) {
+      view.append(TW.emptyState('Could not load your bookings', errorText(error, 'Please try again.'),
+        TW.button('Try again', 'btn btn-primary', () => TW.render())));
+      return;
+    }
+
+    const bookings = payload.reservations || [];
+    /* A sitting stays under "Upcoming" until it ends, so a table in progress is
+       still visible; changes are closed on it once the start time has passed. */
+    const stillLive = (booking) => booking.status === 'booked' && TW.asDate(booking.end_at).getTime() > Date.now();
+    const hasStarted = (booking) => TW.asDate(booking.start_at).getTime() <= Date.now();
+    const upcoming = bookings.filter(stillLive).sort((a, b) => (a.start_at < b.start_at ? -1 : 1));
+    const past = bookings.filter((booking) => !stillLive(booking)).sort((a, b) => (a.start_at > b.start_at ? -1 : 1));
+
+    view.append(bookingSection('Upcoming', upcoming, true));
+    view.append(bookingSection('Past', past, false));
+    view.append(recordPanel(records));
+
+    function bookingSection(title, items, future) {
+      const panel = TW.el('section', null, 'panel bookings-panel');
+      const headRow = TW.el('div', null, 'section-head');
+      headRow.append(TW.el('h2', title));
+      headRow.append(TW.el('span', items.length + (items.length === 1 ? ' booking' : ' bookings'), 'muted'));
+      panel.append(headRow);
+      if (!items.length) {
+        panel.append(future
+          ? TW.emptyState('No upcoming bookings', 'Pick a date and we will hold the table.',
+            TW.button('Find a table', 'btn btn-primary', () => TW.go('discover')))
+          : TW.emptyState('No past bookings yet', 'A booking appears here once its start time has passed.'));
+        return panel;
+      }
+      const list = TW.el('div', null, 'booking-list');
+      items.forEach((booking) => list.append(bookingCard(booking, future)));
+      panel.append(list);
+      return panel;
+    }
+
+    function bookingCard(booking, future) {
+      const started = hasStarted(booking);
+      const card = TW.el('article', null, 'booking-card');
+      const top = TW.el('div', null, 'booking-card-head');
+      const left = TW.el('div');
+      left.append(TW.el('h3', booking.restaurant));
+      left.append(TW.el('p', 'Table ' + booking.label + ' · ' + guests(booking.party_size), 'muted'));
+      top.append(left);
+      const side = TW.el('div', null, 'booking-side');
+      side.append(TW.badge(statusText(booking.status), statusKind(booking.status)));
+      if (future && !started) side.append(TW.el('span', 'Starts ' + TW.delay(booking.start_at), 'countdown'));
+      if (future && started) side.append(TW.el('span', 'Sitting has started', 'countdown is-live'));
+      top.append(side);
+      card.append(top);
+      card.append(TW.el('p', stampAt(booking.start_at) + ' – ' + TW.clock(booking.end_at), 'booking-when'));
+      if (booking.note) card.append(TW.el('p', 'Note: ' + booking.note, 'booking-note'));
+      if (future && started) {
+        card.append(TW.el('p', 'Changes are closed once the sitting starts. Ask the restaurant if you need anything.', 'muted note-line'));
+      } else if (future) {
+        card.append(bookingActions(booking));
+      }
+      return card;
+    }
+
+    function bookingActions(booking) {
+      const row = TW.el('div', null, 'actions booking-actions', {
+        role: 'group',
+        'aria-label': 'Actions for ' + booking.restaurant + ', ' + stampAt(booking.start_at)
+      });
+      row.append(TW.button('Add to calendar', 'btn btn-small', () => downloadCalendar(booking)));
+      row.append(TW.button('Add a note', 'btn btn-small', () => openNoteEditor(booking, row)));
+      row.append(TW.button('Reschedule', 'btn btn-small', () => reschedule(booking)));
+      row.append(TW.button('Cancel booking', 'btn btn-small btn-cancel', () => cancelBooking(booking)));
+      return row;
+    }
+
+    function openNoteEditor(booking, row) {
+      const form = TW.el('form', null, 'note-editor');
+      const input = TW.el('textarea', null, null, { id: 'note-' + booking.id, rows: '3', maxlength: '200' });
+      input.value = booking.note || '';
+      form.append(TW.field('Note for the restaurant', input, 'Up to 200 characters. The restaurant sees this before you arrive.'));
+      const buttons = TW.el('div', null, 'actions');
+      const save = TW.el('button', 'Save note', 'btn btn-primary btn-small');
+      save.type = 'submit';
+      const close = TW.button('Cancel', 'btn btn-quiet btn-small', () => {
+        form.remove();
+        row.style.display = '';
+      });
+      TW.append(buttons, save, close);
+      form.append(buttons);
+
+      row.style.display = 'none';
+      row.parentNode.append(form);
+      input.focus();
+
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        save.disabled = true;
+        try {
+          await TW.api('reservations/' + booking.id, { note: input.value.trim() }, 'PATCH');
+          TW.notify('Note saved', 'ok');
+          await TW.render();
+        } catch (error) {
+          TW.fieldError(input, errorText(error, 'Could not save that note'));
+          save.disabled = false;
+        }
+      });
+    }
+
+    async function cancelBooking(booking) {
+      const okay = await TW.confirmDialog(
+        'Cancel the table for ' + guests(booking.party_size) + ' at ' + booking.restaurant
+        + ' on ' + stampAt(booking.start_at) + '? Cancellation closes when the booking starts.',
+        'Cancel booking', true);
+      if (!okay) return;
+      try {
+        await TW.api('status', { id: booking.id, status: 'cancelled' }, 'POST');
+        forgetSummary();
+        TW.notify('Booking cancelled', 'ok');
+        await TW.render();
+      } catch (error) {
+        TW.notify(errorText(error, 'Could not cancel that booking'), 'error');
+      }
+    }
+
+    async function reschedule(booking) {
+      try {
+        const found = await TW.api('restaurants?q=' + encodeURIComponent(booking.restaurant));
+        const venues = found.restaurants || [];
+        const match = venues.filter((venue) => venue.name === booking.restaurant)[0] || venues[0];
+        if (!match) {
+          TW.notify('That restaurant is no longer listed', 'error');
+          return;
+        }
+        TW.notify('Choose a new time and book it. Your current table stays booked until you cancel it.', 'ok');
+        TW.go('#/venue/' + match.id + '?party=' + booking.party_size + '&date=' + TW.isoLocal(TW.asDate(booking.start_at)));
+      } catch (error) {
+        TW.notify(errorText(error, 'Could not open the restaurant page'), 'error');
+      }
+    }
+
+    function recordPanel(data) {
+      const panel = TW.el('section', null, 'panel record-panel', { 'aria-label': 'Your record' });
+      panel.append(TW.el('p', 'YOUR RECORD', 'eyebrow'));
+      panel.append(TW.el('h2', 'Your record'));
+      if (!data) {
+        panel.append(TW.el('p', 'Your record is unavailable right now. Your bookings above are unaffected.', 'muted'));
+        return panel;
+      }
+      const stats = TW.el('p', null, 'record-stats');
+      stats.append(TW.el('strong', 'Completed ' + data.completed));
+      stats.append(TW.el('span', ' · ', 'muted'));
+      stats.append(TW.el('strong', 'No-shows ' + data.no_shows));
+      panel.append(stats);
+
+      const rule = data.rule || {};
+      const window = rule.completed_window || 20;
+      const minimum = rule.min_samples || 3;
+      panel.append(TW.el('p', 'Based on your last ' + window + ' completed bookings. Fewer than ' + minimum
+        + ' is not judged. Cancellations are not counted.', 'muted'));
+
+      const history = (data.history || []).slice(0, 10);
+      if (!history.length) {
+        panel.append(TW.el('p', 'No completed bookings yet. Your history appears after a table is recorded.', 'muted'));
+        return panel;
+      }
+      const wrap = TW.el('div', null, 'table-wrap');
+      const table = TW.el('table', null, 'stack-mobile');
+      table.append(TW.el('caption', 'Your last ' + history.length + (history.length === 1 ? ' outcome' : ' outcomes')));
+      const headRow = TW.el('tr');
+      ['Date', 'Restaurant', 'Outcome'].forEach((label) => {
+        headRow.append(TW.el('th', label, null, { scope: 'col' }));
+      });
+      const thead = TW.el('thead');
+      thead.append(headRow);
+      const tbody = TW.el('tbody');
+      history.forEach((item) => {
+        const row = TW.el('tr');
+        const outcome = TW.el('td', null, null, { 'data-label': 'Outcome' });
+        outcome.append(TW.badge(statusText(item.status), statusKind(item.status)));
+        TW.append(row,
+          TW.el('td', stampAt(item.start_at), null, { 'data-label': 'Date' }),
+          TW.el('td', item.restaurant, null, { 'data-label': 'Restaurant' }),
+          outcome);
+        tbody.append(row);
+      });
+      TW.append(table, thead, tbody);
+      wrap.append(table);
+      panel.append(wrap);
+      return panel;
+    }
+  }
+
+  /* ------------------------------------------------------------------- routing */
+
   TW.navs.customer = [
     { route: 'discover', label: 'Find a table' },
     { route: 'mine', label: 'My bookings' }
   ];
   TW.views.customer = {
-    discover: async (view) => { view.append(TW.el('h2', 'Find a table')); },
-    mine: async (view) => { view.append(TW.el('h2', 'My bookings')); }
+    discover: discoverView,
+    venue: venueView,
+    mine: mineView
   };
 })();
