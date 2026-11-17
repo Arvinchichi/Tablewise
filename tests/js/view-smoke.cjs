@@ -80,6 +80,164 @@ function clickByText(root, text) {
 
 const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
 
+async function settle(predicate, tries = 80) {
+  for (let attempt = 0; attempt < tries; attempt++) {
+    if (predicate()) return true;
+    await tick(25);
+  }
+  return predicate();
+}
+
+function hasClass(node, name) {
+  return (node.className || '').split(/\s+/).includes(name);
+}
+
+function skeletons(root) {
+  return collect(root, (node) => hasClass(node, 'skeleton'));
+}
+
+/* Makes "while the data is in flight" visible: without it the local server answers
+   before the next turn of the event loop and a blanked page cannot be observed. */
+function slowFetch(sandbox, ms) {
+  const real = sandbox.fetch;
+  sandbox.fetch = async (pathname, options) => {
+    await tick(ms);
+    return real(pathname, options);
+  };
+}
+
+/* A click on a control that only changes data on the same page must update that
+   part of the page, not tear the page down and paint a skeleton over it. These
+   checks look at the DOM the way a diner does: while the request is in flight the
+   page they were reading has to stay on screen, and the control they used has to
+   survive. */
+async function inPlaceChecks(failures) {
+  const manager = await login('manager@demo.test');
+
+  /* 1. Manager ledger: changing a filter keeps the filters and the rows on screen. */
+  {
+    const sandbox = buildRuntime();
+    const document = sandbox.document;
+    sandbox.location._h = '#/bookings';
+    sandbox.window.TW.state.user = manager;
+    await sandbox.window.TW.render();
+    const view = document.getElementById('view');
+    const ledger = () => collect(view, (node) => hasClass(node, 'table-wrap'))[0];
+    await settle(() => ledger() && ledger().textContent.includes('Cancelled'));
+    const select = collect(view, (node) => node.id === 'filter-status')[0];
+    if (!select) {
+      failures.push('bookings: no status filter to change');
+    } else if (!ledger()) {
+      failures.push('bookings: ledger never rendered');
+    } else {
+      select.value = 'attended';
+      select.dispatch('change');
+      if (skeletons(view).length) failures.push('bookings: filtering blanked the ledger and showed a skeleton');
+      if (collect(view, (node) => node.id === 'filter-status')[0] !== select) {
+        failures.push('bookings: filtering rebuilt the filter controls, so the select loses focus');
+      }
+      const updated = await settle(() => ledger() && !ledger().textContent.includes('Cancelled'));
+      if (!updated) failures.push('bookings: filtering never replaced the rows');
+      else console.log('ok   bookings/filter updates in place');
+    }
+  }
+
+  /* 2. Manager today: a refresh after an action keeps the page painted. */
+  {
+    const sandbox = buildRuntime();
+    const document = sandbox.document;
+    sandbox.location._h = '#/today';
+    sandbox.window.TW.state.user = manager;
+    await sandbox.window.TW.render();
+    const view = document.getElementById('view');
+    await settle(() => view.textContent.includes('Needs you now'));
+    const before = view.textContent.length;
+    if (typeof sandbox.window.TW.refresh !== 'function') {
+      failures.push('core: TW.refresh (in-place re-render) is missing');
+    } else {
+      const pending = sandbox.window.TW.refresh();
+      const during = view.textContent.length;
+      if (during < before * 0.9) failures.push('today: refreshing blanked the page while the data was in flight');
+      if (skeletons(view).length) failures.push('today: refreshing painted a skeleton over a rendered page');
+      await pending;
+      if (view.textContent.length < before * 0.9) failures.push('today: refresh left the page with less than it had');
+      else console.log('ok   today/refresh keeps the page painted (' + before + ' chars)');
+    }
+  }
+
+  /* 3. Diner venue page: party, date and sitting are inputs to the slot list, not a
+     reason to throw the booking panel away. */
+  {
+    const customer = await login('customer@demo.test');
+    const sandbox = buildRuntime();
+    const document = sandbox.document;
+    sandbox.location._h = '#/venue/1';
+    sandbox.window.TW.state.user = customer;
+    await sandbox.window.TW.render();
+    const view = document.getElementById('view');
+    const chips = () => collect(view, (node) => hasClass(node, 'slot-chip'));
+    const labels = () => chips().map((node) => (node.children[0] ? node.children[0].textContent : '')).join(' ');
+    const sittings = () => collect(view, (node) => node.tagName === 'BUTTON' && /^\d+ min$/.test((node.textContent || '').trim()));
+    await settle(() => chips().length > 0);
+    const longer = sittings().filter((node) => (node.textContent || '').trim() === '120 min')[0];
+    if (!longer) {
+      failures.push('venue: no 120 minute sitting to switch to');
+    } else {
+      const before = labels();
+      longer.dispatch('click');
+      if (skeletons(view).length) failures.push('venue: changing the sitting blanked the booking panel');
+      if (!collect(view, (node) => node === longer).length) failures.push('venue: changing the sitting rebuilt the sitting chips');
+      const resized = await settle(() => labels() !== before);
+      if (!resized) failures.push('venue: a longer sitting did not change the available times');
+      else if (!chips().length) failures.push('venue: a longer sitting left no times at all');
+      else console.log('ok   venue/sitting updates in place (' + before + ' -> ' + labels() + ')');
+    }
+
+    /* 4. Picking a time is a pressed-state change, not a repaint of every chip. */
+    const first = chips()[0];
+    if (!first) {
+      failures.push('venue: no time chip to pick');
+    } else {
+      first.dispatch('click');
+      if (chips()[0] !== first) failures.push('venue: picking a time repainted every chip instead of the pressed state');
+      else if (first.getAttribute('aria-pressed') !== 'true') failures.push('venue: the picked time is not marked pressed');
+      else console.log('ok   venue/pick flips the pressed state only');
+    }
+  }
+
+  /* 5. Diner search: typing must not wipe the cards that are already there. */
+  {
+    const customer = await login('customer@demo.test');
+    const sandbox = buildRuntime();
+    slowFetch(sandbox, 120);
+    const document = sandbox.document;
+    sandbox.location._h = '#/discover';
+    sandbox.window.TW.state.user = customer;
+    await sandbox.window.TW.render();
+    const view = document.getElementById('view');
+    const cards = () => collect(view, (node) => hasClass(node, 'venue-card'));
+    await settle(() => cards().length > 0, 160);
+    const search = collect(view, (node) => node.id === 'find-search')[0];
+    if (!search) {
+      failures.push('discover: no search box');
+    } else if (!cards().length) {
+      failures.push('discover: no restaurant cards to start from');
+    } else {
+      search.value = 'jade';
+      search.dispatch('input');
+      await tick(300);   // the input is debounced by 250 ms
+      if (skeletons(view).length) failures.push('discover: searching blanked the results and showed a skeleton');
+      if (!cards().length) failures.push('discover: searching wiped the results before the new ones arrived');
+      const narrowed = await settle(() => cards().length === 1, 160);
+      if (!narrowed) {
+        failures.push('discover: searching never replaced the cards (' + cards().length + ' left)');
+      } else {
+        console.log('ok   discover/search swaps only the cards');
+      }
+    }
+  }
+}
+
 (async function main() {
   const failures = [];
   const checks = [
@@ -180,12 +338,14 @@ const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms || 0));
     }
   }
 
+  await inPlaceChecks(failures);
+
   if (failures.length) {
     console.error('\nFAILURES:');
     failures.forEach((line) => console.error(' - ' + line));
     process.exit(1);
   }
-  console.log('\nview smoke: all views rendered');
+  console.log('\nview smoke: all views rendered, same-page clicks update in place');
 })().catch((error) => {
   console.error(error);
   process.exit(1);

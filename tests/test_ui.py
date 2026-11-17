@@ -1,7 +1,9 @@
 """Renders every UI view against a live server inside a minimal fake DOM.
 
 This is the only automated check that the browser code actually runs: a typo in a
-view function would otherwise only show up when a human opens the page.
+view function would otherwise only show up when a human opens the page. It also
+watches what a same-page click does to the DOM: filtering the ledger or changing a
+sitting has to update that region, not blank the page and paint a skeleton over it.
 Skipped when Node.js is not installed (the app itself has no Node dependency).
 """
 import os
