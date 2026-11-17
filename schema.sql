@@ -1,14 +1,36 @@
 PRAGMA foreign_keys=ON;
 -- One restaurant may have many managers; every manager belongs to exactly one restaurant.
-CREATE TABLE restaurants(id INTEGER PRIMARY KEY, name TEXT NOT NULL, cuisine TEXT NOT NULL, location TEXT NOT NULL);
+CREATE TABLE restaurants(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  cuisine TEXT NOT NULL,
+  location TEXT NOT NULL,
+  address TEXT,
+  phone TEXT,
+  price_level TEXT CHECK(price_level IS NULL OR price_level IN ('$','$$','$$$','$$$$')),
+  description TEXT,
+  -- Fixed offset from UTC for this venue's service periods. A demo stand-in for IANA
+  -- zones (stdlib zoneinfo has no database on Windows); no DST support.
+  utc_offset_min INTEGER NOT NULL DEFAULT 0 CHECK(utc_offset_min BETWEEN -720 AND 840)
+);
 CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('customer','manager')), restaurant_id INTEGER REFERENCES restaurants(id), CHECK((role='manager')=(restaurant_id IS NOT NULL)));
 CREATE INDEX idx_restaurant_managers ON users(restaurant_id);
-CREATE TABLE dining_tables(id INTEGER PRIMARY KEY, restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), label TEXT NOT NULL, capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 20), UNIQUE(restaurant_id,label));
-CREATE TABLE reservations(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), table_id INTEGER NOT NULL REFERENCES dining_tables(id), start_at TEXT NOT NULL, end_at TEXT NOT NULL, party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20), status TEXT NOT NULL DEFAULT 'booked' CHECK(status IN ('booked','cancelled','attended','no_show')), CHECK(end_at>start_at));
+CREATE TABLE dining_tables(id INTEGER PRIMARY KEY, restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), label TEXT NOT NULL, capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 20), active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), UNIQUE(restaurant_id,label));
+-- weekday: 0=Monday. open_min/close_min are minutes from local midnight; close may be 1440.
+CREATE TABLE service_periods(id INTEGER PRIMARY KEY, restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), weekday INTEGER NOT NULL CHECK(weekday BETWEEN 0 AND 6), label TEXT NOT NULL, open_min INTEGER NOT NULL CHECK(open_min BETWEEN 0 AND 1439), close_min INTEGER NOT NULL CHECK(close_min BETWEEN 1 AND 1441), CHECK(close_min>open_min), UNIQUE(restaurant_id,weekday,label));
+CREATE INDEX idx_service_periods ON service_periods(restaurant_id,weekday);
+CREATE TABLE reservations(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), table_id INTEGER NOT NULL REFERENCES dining_tables(id), start_at TEXT NOT NULL, end_at TEXT NOT NULL, party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20), status TEXT NOT NULL DEFAULT 'booked' CHECK(status IN ('booked','cancelled','attended','no_show')), note TEXT, source TEXT NOT NULL DEFAULT 'online' CHECK(source IN ('online','phone','walk_in')), CHECK(end_at>start_at));
 CREATE INDEX idx_booking_overlap ON reservations(table_id,status,start_at,end_at);
 CREATE INDEX idx_user_history ON reservations(user_id,start_at DESC);
+CREATE INDEX idx_reservation_window ON reservations(start_at,status);
 CREATE TABLE attendance_records(reservation_id INTEGER PRIMARY KEY REFERENCES reservations(id), outcome TEXT NOT NULL CHECK(outcome IN ('attended','no_show')), recorded_by INTEGER NOT NULL REFERENCES users(id), recorded_at TEXT NOT NULL);
 CREATE TABLE risk_profiles(user_id INTEGER PRIMARY KEY REFERENCES users(id), completed INTEGER NOT NULL, no_shows INTEGER NOT NULL, flagged INTEGER NOT NULL CHECK(flagged IN (0,1)), updated_at TEXT NOT NULL);
+-- A request to be told when a matching slot opens. Never holds a table.
+CREATE TABLE waitlist_requests(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), date TEXT NOT NULL, from_min INTEGER NOT NULL CHECK(from_min BETWEEN 0 AND 1439), to_min INTEGER NOT NULL CHECK(to_min BETWEEN 1 AND 1440), party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20), note TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','notified','fulfilled','expired')), created_at TEXT NOT NULL, CHECK(to_min>from_min));
+CREATE INDEX idx_waitlist_restaurant ON waitlist_requests(restaurant_id,date,status);
 CREATE TRIGGER booking_capacity BEFORE INSERT ON reservations WHEN NEW.party_size>(SELECT capacity FROM dining_tables WHERE id=NEW.table_id) BEGIN SELECT RAISE(ABORT,'Table capacity exceeded'); END;
 CREATE TRIGGER booking_overlap BEFORE INSERT ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
-PRAGMA user_version=2;
+-- Rescheduling and party-size changes must face the same rules as insertion.
+CREATE TRIGGER booking_capacity_update BEFORE UPDATE OF party_size,table_id ON reservations WHEN NEW.party_size>(SELECT capacity FROM dining_tables WHERE id=NEW.table_id) BEGIN SELECT RAISE(ABORT,'Table capacity exceeded'); END;
+CREATE TRIGGER booking_overlap_update BEFORE UPDATE OF start_at,end_at,table_id,status ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE id<>NEW.id AND table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
+PRAGMA user_version=3;
