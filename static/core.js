@@ -50,6 +50,28 @@
     return node;
   }
 
+  /* Replace a region in one step: the reader never sees it empty. */
+  function swap(host, source) {
+    while (host.firstChild) host.removeChild(host.firstChild);
+    while (source.firstChild) host.appendChild(source.firstChild);
+    return host;
+  }
+
+  /* Mark a region busy only if the wait is long enough to notice. A local request
+     that answers in 10 ms must leave the pixels alone; a slow one gets a quiet dim
+     instead of a skeleton that blanks the region. */
+  function busyLater(node, delayMs) {
+    let finished = false;
+    const timer = setTimeout(() => {
+      if (!finished) node.classList.add('is-busy');
+    }, delayMs === undefined ? 140 : delayMs);
+    return function finish() {
+      finished = true;
+      clearTimeout(timer);
+      node.classList.remove('is-busy');
+    };
+  }
+
   function append(parent, ...children) {
     for (const child of children) if (child) parent.append(child);
     return parent;
@@ -281,7 +303,10 @@
     view.append(card);
   }
 
-  async function render() {
+  let renderSeq = 0;
+
+  async function render(options) {
+    const soft = !!(options && options.soft);
     const user = state.user;
     if (!user) return renderLogin();
     const role = user.role;
@@ -289,27 +314,62 @@
     const route = routeOf() || (items[0] && items[0].route) || '';
     state.route = route;
     const [name, ...params] = route.split('/');
-    renderNav(items, name);
+    const view = $('view');
+    const renderer = (views[role] || {})[name];
+    if (!renderer) {
+      renderNav(items, name);
+      clear(view).append(emptyState('Nothing here', 'That page does not exist. Use the navigation above.'));
+      return;
+    }
+    /* Only the last render may paint: two quick clicks must not let the older
+       response win. */
+    const seq = ++renderSeq;
+
+    if (!soft) {
+      renderNav(items, name);
+      renderAccount(user);
+      clear(view).append(skeleton(4));
+      try {
+        await renderer(view, params);
+      } catch (error) {
+        if (seq !== renderSeq) return;
+        clear(view).append(emptyState('Could not load this page', error.message || 'Please try again.',
+          button('Try again', 'btn btn-primary', () => render())));
+      }
+      if (seq === renderSeq) document.title = 'TableWise · ' + (name || 'home');
+      return;
+    }
+
+    /* Soft: the reader keeps the page they are on. The next one is built off-screen
+       and swapped in once, so there is no blank frame, no skeleton, and no scroll
+       jump. Errors leave the old page alone instead of replacing it with an error. */
+    const stage = document.createElement('div');
+    try {
+      await renderer(stage, params);
+    } catch (error) {
+      if (seq === renderSeq) notify(error.message || 'Could not refresh this page', 'error');
+      return;
+    }
+    if (seq !== renderSeq || !stage.firstChild) return;   // a newer render won, or the view declined
+    const scrollY = typeof window.scrollY === 'number' ? window.scrollY : 0;
+    view.setAttribute('aria-busy', 'true');
+    swap(view, stage);
+    view.removeAttribute('aria-busy');
+    if (scrollY) window.scrollTo(0, scrollY);
+    document.title = 'TableWise · ' + (name || 'home');
+  }
+
+  function refresh() {
+    return render({ soft: true });
+  }
+
+  function renderAccount(user) {
     const account = clear($('account'));
     account.append(el('span', user.name + (user.restaurant_name ? ' · ' + user.restaurant_name : ''), 'account-who'));
     account.append(button('Sign out', 'btn btn-quiet', async () => {
       try { await api('logout', {}); } catch (error) { /* ignore */ }
       await boot(null);
     }));
-    const view = clear($('view'));
-    const renderer = (views[role] || {})[name];
-    if (!renderer) {
-      view.append(emptyState('Nothing here', 'That page does not exist. Use the navigation above.'));
-      return;
-    }
-    view.append(skeleton(4));
-    try {
-      await renderer(view, params);
-    } catch (error) {
-      clear(view).append(emptyState('Could not load this page', error.message || 'Please try again.',
-        button('Try again', 'btn btn-primary', () => render())));
-    }
-    document.title = 'TableWise · ' + (name || 'home');
   }
 
   async function boot(user) {
@@ -334,8 +394,8 @@
   window.addEventListener('hashchange', render);
 
   window.TW = {
-    api, el, button, badge, clear, append, field, notify, fieldError, errorsOf,
-    skeleton, emptyState, clock, dayLabel, stamp, delay, asDate, isoLocal, sameDay,
-    drawer, closeLayer, confirmDialog, go, render, boot, state, views, navs, $
+    api, el, button, badge, clear, swap, append, field, notify, fieldError, errorsOf,
+    skeleton, emptyState, busyLater, clock, dayLabel, stamp, delay, asDate, isoLocal, sameDay,
+    drawer, closeLayer, confirmDialog, go, render, refresh, boot, state, views, navs, $
   };
 })();
