@@ -55,6 +55,7 @@ class ManagerTests(ApiCase):
         self.assertIn(first, placements)
         self.assertIn(second, placements)
         self.assertIn([first, second, 5], view['tight'], 'only five minutes to clear the table')
+        self.assertTrue(all(pair[2] < 15 for pair in view['tight']), 'a long gap is not a tight turn')
         self.assertEqual(placements[first]['start_local'], '12:00')
         self.assertEqual(placements[first]['label'], 'T05')
 
