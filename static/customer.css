@@ -2,12 +2,6 @@
    Colours, spacing and radii come from the tokens in base.css; nothing is
    redefined here so the manager side keeps a single palette. */
 
-/* Workaround for base.css: `.layer { display: flex }` outranks the `hidden`
-   attribute, so the overlay stayed on screen and swallowed every click.
-   customer.css loads after base.css, so the attribute is restored here. The
-   proper fix belongs in base.css (`[hidden] { display: none !important }`). */
-.layer[hidden] { display: none; }
-
 /* ------------------------------------------------------------------- headings */
 
 .page-head { margin: 2px 0 20px; }

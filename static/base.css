@@ -27,6 +27,9 @@
 
 * { box-sizing: border-box; }
 
+/* The `hidden` attribute must always win: several components set display:flex. */
+[hidden] { display: none !important; }
+
 body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
 
 h1, h2, h3 { font-family: var(--serif); font-weight: normal; margin: 0 0 .4em; line-height: 1.15; }
@@ -172,7 +175,12 @@ tbody tr:hover { background: #fbfaf5; }
 @keyframes slide-in { from { transform: translateX(24px); opacity: .4; } to { transform: none; opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .sheet { animation: none; } }
 .drawer-head { display: flex; justify-content: space-between; align-items: start; gap: 12px; margin-bottom: 12px; }
-.dialog { background: var(--card); border-radius: var(--radius); padding: 22px; width: min(420px, 92vw); align-self: center; margin: 0 auto; box-shadow: var(--shadow); }
+/* Confirmation dialogs are centred on the viewport, independent of the sheet that hosts them. */
+.dialog {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  width: min(420px, calc(100vw - 32px)); margin: 0; background: var(--card);
+  border-radius: var(--radius); padding: 22px; box-shadow: var(--shadow); z-index: 41;
+}
 .dialog-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
 
 /* ---------------------------------------------------------------- print */
