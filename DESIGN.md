@@ -11,6 +11,7 @@ erDiagram
   RESTAURANTS ||--o{ USERS : "has managers"
   RESTAURANTS ||--o{ DINING_TABLES : contains
   RESTAURANTS ||--o{ SERVICE_PERIODS : opens
+  RESTAURANTS ||--o{ VENUE_DURATIONS : sells
   RESTAURANTS ||--o{ WAITLIST_REQUESTS : receives
   USERS ||--o{ RESERVATIONS : makes
   USERS ||--o{ WAITLIST_REQUESTS : asks
@@ -19,7 +20,7 @@ erDiagram
   USERS ||--o| RISK_PROFILES : summarizes
 ```
 
-实体表以用户、餐厅、餐桌、营业时段、预约为中心，字段依赖主键，按 3NF 组织。餐厅与经理是 1:N：关系落在 `users.restaurant_id` 外键；`CHECK((role='manager')=(restaurant_id IS NOT NULL))` 把角色与归属的一致性交给数据库。`service_periods` 按「周几 + 餐段」存本地分钟数，一家餐厅一周最多 14 条；`dining_tables.active` 是软删除，保留历史预约外键。`waitlist_requests` 只是「有空位请通知我」的请求，**不占用桌位**，因此与 `reservations` 没有外键关系。`attendance_records` 与预约状态是有意的受控冗余；`risk_profiles` 是有意的反规范化缓存。
+实体表以用户、餐厅、餐桌、营业时段、预约为中心，字段依赖主键，按 3NF 组织。餐厅与经理是 1:N：关系落在 `users.restaurant_id` 外键；`CHECK((role='manager')=(restaurant_id IS NOT NULL))` 把角色与归属的一致性交给数据库。`service_periods` 按「周几 + 餐段」存本地分钟数，一家餐厅一周最多 14 条；`venue_durations` 是一张只含「这家店卖哪几种坐席时长」的多值表（60/90/120），`restaurants.slot_interval_min` 存起始时间的网格（15–120 分钟）。`dining_tables.active` 是软删除，保留历史预约外键。`waitlist_requests` 只是「有空位请通知我」的请求，**不占用桌位**，因此与 `reservations` 没有外键关系。`attendance_records` 与预约状态是有意的受控冗余；`risk_profiles` 是有意的反规范化缓存；`reservations.confirmed_at/confirmed_by` 与 `status` 正交——「餐厅已确认」不是生命周期状态，取消/改期后仍要能单独判断。
 
 ## Time model
 
@@ -31,7 +32,7 @@ erDiagram
 
 预约写入先执行 `BEGIN IMMEDIATE` 获取 SQLite 写事务，再在应用层检查容量与重叠，最后由数据库触发器兜底。SQLite 串行化写者，其他写者等待最多 15 秒。区间使用 `[start_at,end_at)`，因此前一预约结束时可以立刻开始下一预约。状态取消释放桌位；已完成历史保留占用。
 
-触发器有四个：插入时的容量与重叠，以及 **UPDATE 时**的容量与重叠。后者是改期功能的前提——只拦截 INSERT 的话，`UPDATE start_at` 会绕过全部约束。改期在一个 `BEGIN IMMEDIATE` 事务里完成；失败回滚，不会留下半改状态。
+触发器有六个：插入时的容量、重叠、**营业时段**；以及 **UPDATE 时**的容量、重叠、营业时段。后者是改期功能的前提——只拦截 INSERT 的话，`UPDATE start_at` 会绕过全部约束。营业时段触发器不依赖应用层参数：它用 `strftime` 按 `restaurants.utc_offset_min` 把 `NEW.start_at` / `NEW.end_at` 换算成本地星期与分钟，要求整段落在同一本地日的某个 `service_periods` 内，因此种子脚本、导入脚本或手工 SQL 都绕不过。改期在一个 `BEGIN IMMEDIATE` 事务里完成；失败回滚，不会留下半改状态。改期还会清空 `confirmed_at`：顾客确认的是那个时间，不是那张桌子。
 
 出席状态的更新、attendance 记录、风险缓存刷新在一个事务中执行。允许取消开始前的预约；到店只能在开始后记录；爽约只能在结束后记录。经理只能操作自己所属餐厅的预约与餐桌；同店多名经理共享同一权限。顾客只能读取自己的预约。
 
@@ -40,11 +41,12 @@ erDiagram
 经理登录后直接进入 **Today**，一屏给出「这个班现在要做什么」：
 
 - **KPI 条**：今日预订数、预期人数、占座率（已订人数 / 在用餐桌席位数）、待处理数。`/api/dashboard` 的 `today` 段一次算好。
-- **待办清单**（`/api/actions`）：服务端把五类信号按紧急度排序后下发，每条带「事实 + 建议 + 一个动作」：迟到未到（`start_at + 15min` 仍 `booked`）、已结束未记结果（`end_at` 已过仍 `booked`）、一小时内开始、需提前确认的顾客、大桌或有备注。阈值是常量（`LATE_GRACE_MIN`、`IMMINENT_MIN`），便于测试。
-- **桌台时间轴**（`/api/timeline?date=`）：每桌一行，横轴是营业时段，预订块按餐厅时钟定位；块外圈小于 15 分钟交接的标斜纹（`tight`），落在营业时段外的用虚线弱化并标注。冲突检测保留为防御（数据异常时才会出现）。
-- **台账**（`/api/reservations`）：按天分组，行内给顾客徽标（需提前确认 / 常客 / 首访 / 爽约比），筛选下推为 SQL，`total` 与 `LIMIT` 分开返回，不再静默截断。
-- **设置**：桌台改容量、停用/启用（有未来预约时拒绝），候补列表与「通知」。
-- **洞察**：近 30 天预订/爽约趋势（原生 SVG）、来源构成、人数段爽约率，以及判定口径说明。
+- **待办清单**（`/api/actions`）：服务端把五类信号按紧急度排序后下发，每条带「事实 + 建议 + 一个动作」：迟到未到（`start_at + 15min` 仍 `booked`）、已结束未记结果（`end_at` 已过仍 `booked`）、一小时内开始、需提前确认的顾客、大桌或有备注。阈值是常量（`LATE_GRACE_MIN`、`IMMINENT_MIN`），便于测试。事实里的时间按餐厅时钟渲染（存的是 UTC，服务端按 `utc_offset_min` 换算）。
+- **已确认与折叠**：「需提前确认」的那一条直接给 `Mark confirmed`，抽屉里也可确认/撤销；已确认、已取消、已记结果的当日订位不再进入待办，折叠到 `Handled today · N` 里。确认只在开席前、只有本店经理可做。
+- **桌台时间轴**（`/api/timeline?date=`）：每桌一行，横轴是营业时段，预订块按餐厅时钟定位；块外圈小于 15 分钟交接的标斜纹（`tight`），落在营业时段外的用虚线弱化。后者现在只作为数据异常的信号——写入路径与触发器都不允许越界，冲突检测同样保留为防御。
+- **台账**（`/api/reservations`）：按天分组，行内给顾客徽标（需提前确认 / 常客 / 首访 / 爽约比）与确认状态，筛选下推为 SQL，`total` 与 `LIMIT` 分开返回，不再静默截断。
+- **设置**：营业时段逐周几增删改（`POST/PATCH/DELETE /api/service-periods`）、订位规则（网格与可售时长，`PATCH /api/settings`）、桌台改容量与停用/启用（有未来预约时拒绝）、候补列表与「通知」。缩短或关闭某天时，若已有未来预订会落到新时段之外，整笔改动被拒绝并报出数量。
+- **洞察**：区间可配（7/14/30/90 天或自定义起止日期，`GET /api/insights?days=|from=&to=`），折线图带纵横坐标轴、网格与每日数字表，来源改饼图，人数段表格给出「完成数 + 爽约率」，以及判定口径说明。序列按天补零：没有预订的日子也是线上的一个点。
 
 状态操作由时间窗决定，前端不再自己拼按钮：未开始 → 取消；已开始未结束 → 到店；已结束 → 到店 / 爽约。提交后该行锁定为结果。这修掉了旧版「结束后同时出现 Attended 与 No-show」的问题。
 
@@ -60,11 +62,11 @@ erDiagram
 
 ## Customer journey
 
-搜索 → 餐厅详情（营业时间、地址、电话、人均、可订时段）→ 选时段 → **确认步骤**（时间、桌号、人数、备注、政策）→ 提交。查询结果卡片不再直接下单——旧版点一下桌号就写库，误触即订。
+搜索 → 餐厅详情（营业时间、地址、电话、人均、**坐席时长**、可订时段）→ 选时段 → **确认步骤**（时间、**时长**、桌号、人数、备注、政策）→ 提交。查询结果卡片不再直接下单——旧版点一下桌号就写库，误触即订。坐席时长来自 `venue_durations`，换时长会重新算「最后一个还能开席的时间」：120 分钟的桌子比 60 分钟的更早收。
 
 没有空位时给出邻近时段，并提供「有空位通知我」：写入 `waitlist_requests`，**不锁位**，返回文案明确写「This does not hold a table」。经理在设置页可以把请求标记为已通知。
 
-「我的预订」按 Upcoming / Past 分卡，支持取消（二次确认）、加备注、下载 `.ics`；页脚显示顾客自己的到店记录与判定口径——被评估的人应该能看到同一份数据。
+「我的预订」按 Upcoming / Past 分卡，支持取消（二次确认）、加备注、下载 `.ics`；被餐厅确认过的订位会显示 `Confirmed by restaurant`。页脚显示顾客自己的到店记录与判定口径——被评估的人应该能看到同一份数据。
 
 ## Accessibility and constraints
 
@@ -101,6 +103,22 @@ WHERE table_id = ? AND status IN ('booked','attended','no_show')
 -- Is a requested slot inside a service period? (venue clock, weekday 0=Monday)
 SELECT * FROM service_periods
 WHERE restaurant_id = ? AND weekday = ? AND open_min <= ? AND close_min >= ?;
+
+-- The containment rule the trigger enforces, as a query: rows that would be stranded.
+SELECT r.id FROM reservations r
+JOIN dining_tables t ON t.id = r.table_id JOIN restaurants s ON s.id = t.restaurant_id
+WHERE NOT EXISTS (
+  SELECT 1 FROM service_periods p WHERE p.restaurant_id = s.id
+    AND p.weekday = (CAST(strftime('%w', r.start_at, (s.utc_offset_min || ' minutes')) AS INTEGER) + 6) % 7
+    AND p.open_min <= CAST(strftime('%H', r.start_at, (s.utc_offset_min || ' minutes')) AS INTEGER) * 60
+                   + CAST(strftime('%M', r.start_at, (s.utc_offset_min || ' minutes')) AS INTEGER)
+    AND p.close_min >= CAST(strftime('%H', r.end_at, (s.utc_offset_min || ' minutes')) AS INTEGER) * 60
+                    + CAST(strftime('%M', r.end_at, (s.utc_offset_min || ' minutes')) AS INTEGER)
+);
+
+-- "Needs you now" from the other side: booked, never confirmed, already ended.
+SELECT r.id, r.start_at FROM reservations r JOIN dining_tables t ON t.id = r.table_id
+WHERE t.restaurant_id = ? AND r.status = 'booked' AND r.confirmed_at IS NULL AND r.end_at <= ?;
 ```
 
 组合索引可缩小候选范围，但重叠查询的两个范围条件不能同时完整利用 B-tree，应在真实数据分布下用 EXPLAIN QUERY PLAN 和基准测量确认收益。
@@ -109,9 +127,9 @@ WHERE restaurant_id = ? AND weekday = ? AND open_min <= ? AND close_min >= ?;
 
 PBKDF2-SHA256（200000 次、随机盐）、随机会话令牌、8 小时过期、HttpOnly/SameSite Cookie、写接口自定义头（且不启用 CORS）、参数化 SQL、基于角色和资源归属的权限检查。
 
-`PATCH` 也走同一套校验：`/api/tables/{id}` 与 `/api/reservations/{id}` 都要求会话中的餐厅/用户与资源归属一致；顾客只能改自己的备注，经理只能改自己餐厅的桌台。改期的权限判定对顾客（本人）与经理（本店）分别检查。
+`PATCH` 也走同一套校验：`/api/tables/{id}`、`/api/reservations/{id}`、`/api/service-periods/{id}` 与 `/api/settings` 都要求会话中的餐厅/用户与资源归属一致；顾客只能改自己的备注，经理只能改自己餐厅的桌台、营业时段与规则，也只有本店经理能标记「已确认」。删除营业时段走 `DELETE /api/service-periods/{id}`，同样要求自定义请求头与会话。
 
-这是本地教学实现：内存会话只适用于单进程；无公开注册、密码重置、登录限速、支付、通知发送（短信/邮件）、评价与餐厅营业日历管理界面。标准库 WSGI server 仅监听 localhost。实际部署应使用生产服务、TLS、持久会话和限速。
+这是本地教学实现：内存会话只适用于单进程；无公开注册、密码重置、登录限速、支付、短信/邮件通知、评价与餐厅假日日历（只有周几的常规营业时段）。标准库 WSGI server 仅监听 localhost。实际部署应使用生产服务、TLS、持久会话和限速。
 
 SQLite 适合可复现课堂演示，写吞吐受单写者模型限制。扩展到 PostgreSQL 时应考虑排他区间约束、`tstzrange` 与数据库事务重试。
 
