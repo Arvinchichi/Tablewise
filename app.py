@@ -1,4 +1,4 @@
-﻿"""TableWise: dependency-free WSGI application. All stored timestamps are UTC."""
+"""TableWise: dependency-free WSGI application. All stored timestamps are UTC."""
 import datetime as dt
 import hashlib
 import hmac
@@ -97,11 +97,16 @@ def free_tables(db, rid, start_iso, end_iso, party):
         "ORDER BY t.capacity,t.id", (rid, party, end_iso, start_iso)).fetchall()
 
 
-def day_slots(db, rid, day, party, duration, limit=3):
+def day_slots(db, rid, day, party, duration, limit=3, label=None):
     """Earliest bookable local start times on a date, as ISO UTC strings."""
     off = offset_of(db, rid)
     out = []
-    for period in db.execute('SELECT * FROM service_periods WHERE restaurant_id=? AND weekday=? ORDER BY open_min', (rid, day.weekday())).fetchall():
+    query = 'SELECT * FROM service_periods WHERE restaurant_id=? AND weekday=?'
+    args = [rid, day.weekday()]
+    if label:
+        query += ' AND label=?'
+        args.append(label)
+    for period in db.execute(query + ' ORDER BY open_min', args).fetchall():
         for minutes in range(period['open_min'], period['close_min'] - duration + 1, 30):
             start = to_utc(dt.datetime.combine(day, dt.time(minutes // 60, minutes % 60)), off)
             if start <= now():
@@ -201,10 +206,6 @@ def interval(data):
 
 
 
-def local_date_default():
-    return now().date().isoformat()
-
-
 RESERVATION_SELECT = (
     "SELECT r.*,s.id restaurant_id,s.name restaurant,t.label,t.capacity,u.name guest_name,"
     "(SELECT COUNT(*) FROM reservations h JOIN dining_tables ht ON ht.id=h.table_id WHERE h.user_id=r.user_id AND ht.restaurant_id=s.id AND h.status='attended') guest_visits "
@@ -232,6 +233,7 @@ def is_flagged(completed, no_shows):
 
 def shape_reservation(row, stats=None):
     item = {k: row[k] for k in ('id', 'table_id', 'start_at', 'end_at', 'party_size', 'status', 'note', 'source', 'restaurant', 'label', 'capacity')}
+    item['restaurant_id'] = row['restaurant_id']
     completed, no_shows = (stats or {}).get(row['user_id'], (0, 0))
     item['guest'] = {'name': row['guest_name'], 'completed': completed, 'no_shows': no_shows,
                      'flagged': is_flagged(completed, no_shows), 'visits': row['guest_visits'],
@@ -347,8 +349,10 @@ def dispatch(path, method, data, user, db):
             raise APIError(400, 'Invalid date')
         party = int(data.get('party_size', 2))
         require(1 <= party <= 20, 400, 'Invalid party size')
+        slot_limit = max(1, min(int(data.get('slot_limit') or 6), 24))
         return {'restaurant': venue, 'service_periods': periods, 'date': day.isoformat(),
-                'slots': [{'start_at': s, 'label': to_local(s, offset_of(db, rid)).strftime('%H:%M')} for s in day_slots(db, rid, day, party, 90)]}
+                'slots': [{'start_at': s, 'label': to_local(s, offset_of(db, rid)).strftime('%H:%M')}
+                          for s in day_slots(db, rid, day, party, 90, limit=slot_limit, label=str(data.get('period') or '') or None)]}
 
     if parts == ['tables'] and method == 'POST':
         require(manager, 403, 'Manager access required')
@@ -414,21 +418,26 @@ def dispatch(path, method, data, user, db):
     if parts == ['availability', 'summary']:
         party = int(data.get('party_size', 2))
         require(1 <= party <= 20, 400, 'Invalid party size')
-        day_q = data.get('date') or local_date_default()
-        try:
-            day = dt.date.fromisoformat(str(day_q))
-        except ValueError:
-            raise APIError(400, 'Invalid date')
+        period = str(data.get('period') or '') or None
+        day_q = data.get('date')
+        if day_q:
+            try:
+                day = dt.date.fromisoformat(str(day_q))
+            except ValueError:
+                raise APIError(400, 'Invalid date')
         out = []
         for venue in db.execute('SELECT id FROM restaurants ORDER BY id'):
             rid = venue['id']
             if manager and rid != restaurant:
                 continue
+            # No date given: each venue means "its own today", not the server's.
+            local_day = day if day_q else local_today(db, rid)
             off = offset_of(db, rid)
-            slots = day_slots(db, rid, day, party, 90, limit=1)
+            slots = day_slots(db, rid, local_day, party, 90, limit=1, label=period)
             label = None if not slots else to_local(slots[0], off).strftime('%H:%M')
-            out.append({'id': rid, 'status': 'available' if label else 'full', 'next_slot': slots[0] if slots else None, 'next_label': label})
-        return {'date': day.isoformat(), 'restaurants': out}
+            out.append({'id': rid, 'date': local_day.isoformat(), 'status': 'available' if label else 'full',
+                        'next_slot': slots[0] if slots else None, 'next_label': label, 'period': period})
+        return {'date': day.isoformat() if day_q else None, 'period': period, 'restaurants': out}
 
     if parts == ['reservations'] and method == 'POST':
         require(not manager, 403, 'Use a customer account to book')
@@ -640,10 +649,25 @@ def dispatch(path, method, data, user, db):
                 'party_bands': bands, 'rule': guest_rule()}
 
     if parts == ['me', 'records'] and method == 'GET':
-        row = db.execute('SELECT completed,no_shows,flagged,updated_at FROM risk_profiles WHERE user_id=?', (uid,)).fetchone()
-        return {'completed': row['completed'] if row else 0, 'no_shows': row['no_shows'] if row else 0,
-                'flagged': bool(row['flagged']) if row else False, 'updated_at': row['updated_at'] if row else None,
-                'rule': guest_rule(), 'history': [
+        # Same rule the manager sees, but per venue: a diner can check exactly what
+        # each restaurant would be told, and the totals are the sum of those windows.
+        venues = []
+        for row in db.execute(
+                "SELECT restaurant_id,name,COUNT(*) completed,SUM(no_show) no_shows FROM ("
+                " SELECT ht.restaurant_id,s.name,(h.status='no_show') no_show,"
+                " ROW_NUMBER() OVER (PARTITION BY ht.restaurant_id ORDER BY h.start_at DESC,h.id DESC) rn"
+                " FROM reservations h JOIN dining_tables ht ON ht.id=h.table_id JOIN restaurants s ON s.id=ht.restaurant_id"
+                " WHERE h.user_id=? AND h.status IN ('attended','no_show')) WHERE rn<=20"
+                " GROUP BY restaurant_id ORDER BY name", (uid,)).fetchall():
+            venues.append({'restaurant_id': row['restaurant_id'], 'name': row['name'],
+                           'completed': row['completed'], 'no_shows': row['no_shows'],
+                           'flagged': is_flagged(row['completed'], row['no_shows'])})
+        profile = db.execute('SELECT updated_at FROM risk_profiles WHERE user_id=?', (uid,)).fetchone()
+        completed = sum(v['completed'] for v in venues)
+        no_shows = sum(v['no_shows'] for v in venues)
+        return {'completed': completed, 'no_shows': no_shows, 'flagged': any(v['flagged'] for v in venues),
+                'updated_at': profile['updated_at'] if profile else None, 'venues': venues, 'rule': guest_rule(),
+                'history': [
                     {'start_at': r['start_at'], 'status': r['status'], 'restaurant': r['restaurant']}
                     for r in db.execute("SELECT r.start_at,r.status,s.name restaurant FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id WHERE r.user_id=? AND r.status IN ('attended','no_show') ORDER BY r.start_at DESC LIMIT 20", (uid,))]}
 
