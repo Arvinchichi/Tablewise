@@ -42,7 +42,8 @@ class PermissionTests(ApiCase):
         for days in (5, 6):
             start = local_iso(20, 0, days, restaurant=2)
             end = local_iso(21, 30, days, restaurant=2)
-            rid = self.insert("INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,status) VALUES(1,7,?,?,2,'booked')", (start, end))
+            rid = self.insert("INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status) "
+                    "VALUES(1,7,(SELECT restaurant_id FROM dining_tables WHERE id=7),?,?,2,'booked')", (start, end))
             self.insert("INSERT INTO attendance_records VALUES(?, 'no_show', 5, ?)", (rid, start))
             self.insert("UPDATE reservations SET status='no_show' WHERE id=?", (rid,))
         at_home = [r for r in self.call('reservations', user=self.manager)['reservations'] if r['guest']['name'] == 'Alex Chen']

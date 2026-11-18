@@ -27,6 +27,9 @@ CREATE TABLE reservations(
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
   table_id INTEGER NOT NULL REFERENCES dining_tables(id),
+  -- Denormalised from dining_tables so every venue-scoped query is one index
+  -- range instead of a probe per table. Kept honest by reservation_venue_guard.
+  restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
   start_at TEXT NOT NULL,
   end_at TEXT NOT NULL,
   party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20),
@@ -42,6 +45,10 @@ CREATE TABLE reservations(
 CREATE INDEX idx_booking_overlap ON reservations(table_id,status,start_at,end_at);
 CREATE INDEX idx_user_history ON reservations(user_id,start_at DESC);
 CREATE INDEX idx_reservation_window ON reservations(start_at,status);
+-- Venue-scoped reads: timeline, ledger, dashboard, insights, waitlist checks.
+CREATE INDEX idx_res_venue_start ON reservations(restaurant_id,start_at);
+-- The per-guest badge inside a venue: covering lookup, no table join.
+CREATE INDEX idx_res_user_venue_status ON reservations(user_id,restaurant_id,status);
 CREATE TABLE attendance_records(reservation_id INTEGER PRIMARY KEY REFERENCES reservations(id), outcome TEXT NOT NULL CHECK(outcome IN ('attended','no_show')), recorded_by INTEGER NOT NULL REFERENCES users(id), recorded_at TEXT NOT NULL);
 CREATE TABLE risk_profiles(user_id INTEGER PRIMARY KEY REFERENCES users(id), completed INTEGER NOT NULL, no_shows INTEGER NOT NULL, flagged INTEGER NOT NULL CHECK(flagged IN (0,1)), updated_at TEXT NOT NULL);
 -- A request to be told when a matching slot opens. Never holds a table.
@@ -51,6 +58,14 @@ CREATE TRIGGER booking_capacity BEFORE INSERT ON reservations WHEN NEW.party_siz
 CREATE TRIGGER booking_overlap BEFORE INSERT ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
 -- Rescheduling and party-size changes must face the same rules as insertion.
 CREATE TRIGGER booking_capacity_update BEFORE UPDATE OF party_size,table_id ON reservations WHEN NEW.party_size>(SELECT capacity FROM dining_tables WHERE id=NEW.table_id) BEGIN SELECT RAISE(ABORT,'Table capacity exceeded'); END;
+-- The denormalised venue must always equal the venue that owns the table, so no
+-- writer (seed, import, ad-hoc SQL) can produce a row the venue queries would miss.
+CREATE TRIGGER reservation_venue_guard BEFORE INSERT ON reservations
+WHEN NEW.restaurant_id<>(SELECT restaurant_id FROM dining_tables WHERE id=NEW.table_id)
+BEGIN SELECT RAISE(ABORT,'Reservation venue does not match its table'); END;
+CREATE TRIGGER reservation_venue_guard_update BEFORE UPDATE OF table_id,restaurant_id ON reservations
+WHEN NEW.restaurant_id<>(SELECT restaurant_id FROM dining_tables WHERE id=NEW.table_id)
+BEGIN SELECT RAISE(ABORT,'Reservation venue does not match its table'); END;
 CREATE TRIGGER booking_overlap_update BEFORE UPDATE OF start_at,end_at,table_id,status ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE id<>NEW.id AND table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
 -- A sitting must sit entirely inside one service period of its venue's weekday, and
 -- inside a single local day. Enforced here as well as in the API so no writer (seed
@@ -79,4 +94,4 @@ WHEN NOT EXISTS (
     AND p.close_min>=CAST(strftime('%H',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)
 )
 BEGIN SELECT RAISE(ABORT,'Outside service hours'); END;
-PRAGMA user_version=4;
+PRAGMA user_version=5;

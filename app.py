@@ -14,7 +14,7 @@ from socketserver import ThreadingMixIn
 
 ROOT = Path(__file__).parent
 DB = os.environ.get('DATABASE_PATH', str(ROOT / 'restaurant.db'))
-SCHEMA_VERSION = 4  # v4 adds confirmation, per-venue sittings/booking grid and the service-window trigger.
+SCHEMA_VERSION = 5  # v5 denormalises the venue onto reservations so venue reads are one index range.
 SESSIONS = {}  # Single-process demo sessions; restart requires login again.
 DURATIONS = (60, 90, 120)  # the sittings a venue may sell
 GRIDS = (15, 30, 45, 60, 90, 120)  # allowed spacing of offered start times
@@ -70,6 +70,11 @@ def offset_of(db, rid):
     return row[0] if row else 0
 
 
+def table_venue(db, table_id):
+    """The restaurant that owns a table: the value reservations.restaurant_id copies."""
+    return db.execute('SELECT restaurant_id FROM dining_tables WHERE id=?', (table_id,)).fetchone()[0]
+
+
 def to_local(utc_iso, off):
     return dt.datetime.fromisoformat(utc_iso) + dt.timedelta(minutes=off)
 
@@ -110,8 +115,8 @@ def periods_of(db, rid):
 def bookings_out_of_hours(db, rid):
     """Upcoming bookings that a change to the opening hours would strand."""
     stamp = now().isoformat(timespec='minutes')
-    rows = db.execute("SELECT r.start_at,r.end_at FROM reservations r JOIN dining_tables t ON t.id=r.table_id "
-                      "WHERE t.restaurant_id=? AND r.status='booked' AND r.start_at>?", (rid, stamp)).fetchall()
+    rows = db.execute("SELECT start_at,end_at FROM reservations "
+                      "WHERE restaurant_id=? AND status='booked' AND start_at>?", (rid, stamp)).fetchall()
     return sum(1 for row in rows if not service_period_for(db, rid, row['start_at'], row['end_at']))
 
 
@@ -245,8 +250,8 @@ def init_db():
         for i, (status, source) in enumerate([('no_show', 'online'), ('attended', 'phone'),
                                               ('attended', 'walk_in'), ('no_show', 'online')]):
             start = to_utc(dt.datetime.combine(today - dt.timedelta(days=i + 1), dt.time(12, 0)), 480)
-            res = db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,status,source) VALUES(1,1,?,?,2,?,?)',
-                             (start.isoformat(timespec='minutes'), (start + dt.timedelta(hours=1)).isoformat(timespec='minutes'), status, source)).lastrowid
+            res = db.execute('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status,source) VALUES(1,1,?,?,?,2,?,?)',
+                             (table_venue(db, 1), start.isoformat(timespec='minutes'), (start + dt.timedelta(hours=1)).isoformat(timespec='minutes'), status, source)).lastrowid
             db.execute('INSERT INTO attendance_records VALUES(?,?,2,?)', (res, status, now().isoformat(timespec='minutes')))
         # Upcoming bookings give each manager dashboard something to act on.
         upcoming = [(2, 2, 1, 1, 18, 0, 90, 'Anniversary — a candle on the table please.', 'online'),
@@ -254,19 +259,19 @@ def init_db():
                     (9, 3, 3, 1, 20, 0, 90, 'Window seat if possible.', 'phone')]
         for table_id, party, user_id, days, hour, minute, duration, note, source in upcoming:
             start = to_utc(dt.datetime.combine(today + dt.timedelta(days=days), dt.time(hour, minute)), 480)
-            db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,note,source) VALUES(?,?,?,?,?,?,?)',
-                       (user_id, table_id, start.isoformat(timespec='minutes'), (start + dt.timedelta(minutes=duration)).isoformat(timespec='minutes'), party, note, source))
+            db.execute('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,note,source) VALUES(?,?,?,?,?,?,?,?)',
+                       (user_id, table_id, table_venue(db, table_id), start.isoformat(timespec='minutes'), (start + dt.timedelta(minutes=duration)).isoformat(timespec='minutes'), party, note, source))
         # One booking later today, inside lunch service: the workspace opens with work
         # in progress instead of an empty shift. (Seeded rows go through the same
         # service-window trigger as real ones, so this cannot be a 3 a.m. sitting.)
         noon = to_utc(dt.datetime.combine(today, dt.time(12, 0)), 480)
-        db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,note,source) VALUES(1,3,?,?,4,?,?)',
-                   (noon.isoformat(timespec='minutes'), (noon + dt.timedelta(minutes=90)).isoformat(timespec='minutes'),
+        db.execute('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,note,source) VALUES(1,3,?,?,?,4,?,?)',
+                   (table_venue(db, 3), noon.isoformat(timespec='minutes'), (noon + dt.timedelta(minutes=90)).isoformat(timespec='minutes'),
                     'Birthday cake in the walk-in.', 'phone'))
         # One booking cancelled today, so the collapsed "handled" list is not empty.
         evening = to_utc(dt.datetime.combine(today, dt.time(19, 0)), 480)
-        db.execute("INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,status) VALUES(3,2,?,?,2,'cancelled')",
-                   (evening.isoformat(timespec='minutes'), (evening + dt.timedelta(minutes=90)).isoformat(timespec='minutes')))
+        db.execute("INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status) VALUES(3,2,?,?,?,2,'cancelled')",
+                   (table_venue(db, 2), evening.isoformat(timespec='minutes'), (evening + dt.timedelta(minutes=90)).isoformat(timespec='minutes')))
         db.execute('INSERT INTO waitlist_requests(user_id,restaurant_id,date,from_min,to_min,party_size,note,status,created_at) VALUES(3,1,?,?,?,?,?,?,?)',
                    ((today + dt.timedelta(days=1)).isoformat(), 1140, 1200, 2, 'Any table near the window.', 'active', now().isoformat(timespec='minutes')))
         refresh_risk(db, 1)
@@ -322,9 +327,9 @@ def interval(data):
 
 
 RESERVATION_SELECT = (
-    "SELECT r.*,s.id restaurant_id,s.name restaurant,t.label,t.capacity,u.name guest_name,"
-    "(SELECT COUNT(*) FROM reservations h JOIN dining_tables ht ON ht.id=h.table_id WHERE h.user_id=r.user_id AND ht.restaurant_id=s.id AND h.status='attended') guest_visits "
-    "FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id "
+    "SELECT r.*,s.name restaurant,t.label,t.capacity,u.name guest_name,"
+    "(SELECT COUNT(*) FROM reservations h WHERE h.user_id=r.user_id AND h.restaurant_id=r.restaurant_id AND h.status='attended') guest_visits "
+    "FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=r.restaurant_id "
     "JOIN users u ON u.id=r.user_id ")
 
 
@@ -337,8 +342,8 @@ def store_stats(db, restaurant_id):
     rows = db.execute(
         "SELECT user_id,COUNT(*) completed,SUM(no_show) no_shows FROM ("
         " SELECT h.user_id,(h.status='no_show') no_show,ROW_NUMBER() OVER (PARTITION BY h.user_id ORDER BY h.start_at DESC,h.id DESC) rn"
-        " FROM reservations h JOIN dining_tables ht ON ht.id=h.table_id"
-        " WHERE ht.restaurant_id=? AND h.status IN ('attended','no_show')) WHERE rn<=20 GROUP BY user_id", (restaurant_id,)).fetchall()
+        " FROM reservations h"
+        " WHERE h.restaurant_id=? AND h.status IN ('attended','no_show')) WHERE rn<=20 GROUP BY user_id", (restaurant_id,)).fetchall()
     return {r['user_id']: (r['completed'], r['no_shows']) for r in rows}
 
 
@@ -606,7 +611,7 @@ def dispatch(path, method, data, user, db):
             busy = db.execute("SELECT COUNT(*) FROM reservations WHERE table_id=? AND status IN ('booked','attended','no_show') AND start_at<? AND end_at>?", (table, end, start)).fetchone()[0]
             require(not busy, 409, 'Table already booked')
             note = str(data.get('note') or '').strip()[:200] or None
-            rid = db.execute('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size,note) VALUES(?,?,?,?,?,?)', (uid, table, start, end, party, note)).lastrowid
+            rid = db.execute('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,note) VALUES(?,?,?,?,?,?,?)', (uid, table, row['restaurant'], start, end, party, note)).lastrowid
             db.commit()
         except BaseException:
             db.rollback()
@@ -622,7 +627,7 @@ def dispatch(path, method, data, user, db):
             require(scope in ('all', 'upcoming', 'past'), 400, 'Invalid scope')
             status = str(data.get('status') or '')
             require(not status or status in ('booked', 'attended', 'no_show', 'cancelled'), 400, 'Invalid status')
-            clauses.append('t.restaurant_id=?')
+            clauses.append('r.restaurant_id=?')
             args.append(restaurant)
             if data.get('table_id'):
                 clauses.append('t.id=?')
@@ -677,7 +682,7 @@ def dispatch(path, method, data, user, db):
         return {'ok': True, 'confirmed': bool(fresh[0]), 'confirmed_at': fresh[0]}
 
     if parts[-1:] == ['reschedule'] and len(parts) == 3 and parts[0] == 'reservations' and method == 'POST':
-        row = db.execute('SELECT r.*,t.restaurant_id FROM reservations r JOIN dining_tables t ON t.id=r.table_id WHERE r.id=?', (int(parts[1]),)).fetchone()
+        row = db.execute('SELECT * FROM reservations WHERE id=?', (int(parts[1]),)).fetchone()
         require(row, 404, 'Reservation not found')
         if not manager:
             require(row['user_id'] == uid, 403, 'Access denied')
@@ -710,7 +715,7 @@ def dispatch(path, method, data, user, db):
     if parts == ['status'] and method == 'POST':
         db.execute('BEGIN IMMEDIATE')
         try:
-            row = db.execute('SELECT r.*,t.restaurant_id FROM reservations r JOIN dining_tables t ON t.id=r.table_id WHERE r.id=?', (int(data['id']),)).fetchone()
+            row = db.execute('SELECT * FROM reservations WHERE id=?', (int(data['id']),)).fetchone()
             require(row, 404, 'Reservation not found')
             status = data['status']
             require(row['status'] == 'booked', 409, 'Reservation already finalized')
@@ -743,7 +748,7 @@ def dispatch(path, method, data, user, db):
         off = offset_of(db, restaurant)
         day_start = to_utc(dt.datetime.combine(day, dt.time(0, 0)), off).isoformat(timespec='minutes')
         day_end = to_utc(dt.datetime.combine(day + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
-        rows = db.execute(RESERVATION_SELECT + "WHERE t.restaurant_id=? AND r.status!='cancelled' AND r.start_at<? AND r.end_at>? ORDER BY r.start_at",
+        rows = db.execute(RESERVATION_SELECT + "WHERE r.restaurant_id=? AND r.status!='cancelled' AND r.start_at<? AND r.end_at>? ORDER BY r.start_at",
                           (restaurant, day_end, day_start)).fetchall()
         bookings = []
         for item in shape_rows(db, rows, restaurant):
@@ -773,7 +778,7 @@ def dispatch(path, method, data, user, db):
         today = local_today(db, restaurant)
         day_start = to_utc(dt.datetime.combine(today, dt.time(0, 0)), off).isoformat(timespec='minutes')
         day_end = to_utc(dt.datetime.combine(today + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
-        rows = shape_rows(db, db.execute(RESERVATION_SELECT + 'WHERE t.restaurant_id=? AND r.start_at<? AND r.end_at>? ORDER BY r.start_at',
+        rows = shape_rows(db, db.execute(RESERVATION_SELECT + 'WHERE r.restaurant_id=? AND r.start_at<? AND r.end_at>? ORDER BY r.start_at',
                                          (restaurant, day_end, day_start)), restaurant)
         return {'date': today.isoformat(), 'actions': build_actions(rows, off), 'done': handled_today(rows)}
 
@@ -786,8 +791,8 @@ def dispatch(path, method, data, user, db):
         days = (last - first).days + 1
         window_start = to_utc(dt.datetime.combine(first, dt.time(0, 0)), off).isoformat(timespec='minutes')
         window_end = to_utc(dt.datetime.combine(last + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
-        rows = db.execute("SELECT r.start_at,r.status,r.party_size,r.source FROM reservations r JOIN dining_tables t ON t.id=r.table_id "
-                          "WHERE t.restaurant_id=? AND r.start_at>=? AND r.start_at<?", (restaurant, window_start, window_end)).fetchall()
+        rows = db.execute("SELECT start_at,status,party_size,source FROM reservations "
+                          "WHERE restaurant_id=? AND start_at>=? AND start_at<?", (restaurant, window_start, window_end)).fetchall()
         # Every day in the window is a point on the line, even when nothing was booked.
         series = {(first + dt.timedelta(days=index)).isoformat():
                   {'date': (first + dt.timedelta(days=index)).isoformat(), 'bookings': 0, 'attended': 0, 'no_shows': 0, 'guests': 0}
@@ -839,12 +844,13 @@ def dispatch(path, method, data, user, db):
         # each restaurant would be told, and the totals are the sum of those windows.
         venues = []
         for row in db.execute(
-                "SELECT restaurant_id,name,COUNT(*) completed,SUM(no_show) no_shows FROM ("
-                " SELECT ht.restaurant_id,s.name,(h.status='no_show') no_show,"
-                " ROW_NUMBER() OVER (PARTITION BY ht.restaurant_id ORDER BY h.start_at DESC,h.id DESC) rn"
-                " FROM reservations h JOIN dining_tables ht ON ht.id=h.table_id JOIN restaurants s ON s.id=ht.restaurant_id"
-                " WHERE h.user_id=? AND h.status IN ('attended','no_show')) WHERE rn<=20"
-                " GROUP BY restaurant_id ORDER BY name", (uid,)).fetchall():
+                "SELECT x.restaurant_id,s.name,COUNT(*) completed,SUM(x.no_show) no_shows FROM ("
+                " SELECT h.restaurant_id,(h.status='no_show') no_show,"
+                " ROW_NUMBER() OVER (PARTITION BY h.restaurant_id ORDER BY h.start_at DESC,h.id DESC) rn"
+                " FROM reservations h"
+                " WHERE h.user_id=? AND h.status IN ('attended','no_show')) x"
+                " JOIN restaurants s ON s.id=x.restaurant_id WHERE x.rn<=20"
+                " GROUP BY x.restaurant_id ORDER BY s.name", (uid,)).fetchall():
             venues.append({'restaurant_id': row['restaurant_id'], 'name': row['name'],
                            'completed': row['completed'], 'no_shows': row['no_shows'],
                            'flagged': is_flagged(row['completed'], row['no_shows'])})
@@ -855,7 +861,7 @@ def dispatch(path, method, data, user, db):
                 'updated_at': profile['updated_at'] if profile else None, 'venues': venues, 'rule': guest_rule(),
                 'history': [
                     {'start_at': r['start_at'], 'status': r['status'], 'restaurant': r['restaurant']}
-                    for r in db.execute("SELECT r.start_at,r.status,s.name restaurant FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=t.restaurant_id WHERE r.user_id=? AND r.status IN ('attended','no_show') ORDER BY r.start_at DESC LIMIT 20", (uid,))]}
+                    for r in db.execute("SELECT r.start_at,r.status,s.name restaurant FROM reservations r JOIN restaurants s ON s.id=r.restaurant_id WHERE r.user_id=? AND r.status IN ('attended','no_show') ORDER BY r.start_at DESC LIMIT 20", (uid,))]}
 
     if parts == ['waitlist'] and method == 'GET':
         require(manager, 403, 'Manager access required')
@@ -960,10 +966,10 @@ def dispatch(path, method, data, user, db):
         require(manager, 403, 'Manager access required')
         require(restaurant, 403, 'No restaurant assigned')
         stamp = now().isoformat(timespec='minutes')
-        row = db.execute("SELECT COUNT(*) bookings,COALESCE(SUM(r.party_size),0) guests FROM reservations r JOIN dining_tables t ON t.id=r.table_id WHERE t.restaurant_id=? AND r.status='booked' AND r.start_at>=?", (restaurant, stamp)).fetchone()
+        row = db.execute("SELECT COUNT(*) bookings,COALESCE(SUM(party_size),0) guests FROM reservations WHERE restaurant_id=? AND status='booked' AND start_at>=?", (restaurant, stamp)).fetchone()
         result = dict(row)
         # Distinct people: avoid counting repeated bookings as separate customers.
-        guests = db.execute("SELECT DISTINCT r.user_id FROM reservations r JOIN dining_tables t ON t.id=r.table_id WHERE t.restaurant_id=? AND r.status='booked' AND r.start_at>=?", (restaurant, stamp)).fetchall()
+        guests = db.execute("SELECT DISTINCT user_id FROM reservations WHERE restaurant_id=? AND status='booked' AND start_at>=?", (restaurant, stamp)).fetchall()
         stats = store_stats(db, restaurant)
         flagged_people = [r['user_id'] for r in guests if is_flagged(*stats.get(r['user_id'], (0, 0)))]
         result['customers'] = len(guests)
@@ -978,7 +984,7 @@ def dispatch(path, method, data, user, db):
         today = local_today(db, restaurant)
         day_start = to_utc(dt.datetime.combine(today, dt.time(0, 0)), off).isoformat(timespec='minutes')
         day_end = to_utc(dt.datetime.combine(today + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
-        today_rows = shape_rows(db, db.execute(RESERVATION_SELECT + "WHERE t.restaurant_id=? AND r.status='booked' AND r.start_at<? AND r.end_at>? ORDER BY r.start_at",
+        today_rows = shape_rows(db, db.execute(RESERVATION_SELECT + "WHERE r.restaurant_id=? AND r.status='booked' AND r.start_at<? AND r.end_at>? ORDER BY r.start_at",
                                                (restaurant, day_end, day_start)), restaurant)
         seats_total = db.execute('SELECT COALESCE(SUM(capacity),0) FROM dining_tables WHERE restaurant_id=? AND active=1', (restaurant,)).fetchone()[0]
         periods = [dict(r) for r in db.execute('SELECT label,open_min,close_min FROM service_periods WHERE restaurant_id=? AND weekday=? ORDER BY open_min', (restaurant, today.weekday()))]

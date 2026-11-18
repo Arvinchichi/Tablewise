@@ -118,7 +118,9 @@ class ApiCase(unittest.TestCase):
         """
         end = self.minutes_ago(minutes_since_end)
         start = (dt.datetime.fromisoformat(end) - dt.timedelta(minutes=60)).isoformat(timespec='minutes')
-        return self.insert('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(3,?,?,?,2)', (table, start, end))
+        return self.insert('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size) '
+                           'VALUES(3,?,(SELECT restaurant_id FROM dining_tables WHERE id=?),?,?,2)',
+                           (table, table, start, end))
 
     def periods(self, weekday=0, restaurant=1):
         db = app.connect()

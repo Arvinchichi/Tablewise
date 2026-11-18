@@ -81,7 +81,8 @@ class BookingTests(ApiCase):
     def test_outside_hours_cannot_be_written_even_with_direct_sql(self):
         night = local_iso(3, 0, 3)
         with self.assertRaises(sqlite3.IntegrityError):
-            self.insert('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(3,2,?,?,2)',
+            self.insert('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size) '
+                        'VALUES(3,2,(SELECT restaurant_id FROM dining_tables WHERE id=2),?,?,2)',
                         (night, local_iso(4, 30, 3)))
 
 

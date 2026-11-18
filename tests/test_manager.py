@@ -34,7 +34,8 @@ class ManagerTests(ApiCase):
         self.assertTrue(unresolved['fact'].startswith('11:30'), 'the manager reads the venue clock, not UTC: ' + unresolved['fact'])
 
     def test_outcomes_can_only_be_recorded_inside_their_window(self):
-        started = self.insert("INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(3,6,?,?,2)",
+        started = self.insert("INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size) "
+                        "VALUES(3,6,(SELECT restaurant_id FROM dining_tables WHERE id=6),?,?,2)",
                               (self.minutes_ago(30), self.minutes_ago(-60)))
         self.expect(409, self.call, 'status', {'id': started, 'status': 'no_show'}, self.manager)
         self.call('status', {'id': started, 'status': 'attended'}, self.manager)
@@ -54,9 +55,11 @@ class ManagerTests(ApiCase):
 
     def test_timeline_places_bookings_on_tables_and_flags_tight_turnarounds(self):
         day = local_iso(12, 0, 3)
-        first = self.insert('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(3,5,?,?,2)',
+        first = self.insert('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size) '
+                        'VALUES(3,5,(SELECT restaurant_id FROM dining_tables WHERE id=5),?,?,2)',
                             (day, local_iso(13, 0, 3)))
-        second = self.insert('INSERT INTO reservations(user_id,table_id,start_at,end_at,party_size) VALUES(3,5,?,?,2)',
+        second = self.insert('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size) '
+                        'VALUES(3,5,(SELECT restaurant_id FROM dining_tables WHERE id=5),?,?,2)',
                              (local_iso(13, 5, 3), local_iso(14, 5, 3)))
         view = self.call('timeline', {'date': day[:10]}, self.manager, method='GET')
         self.assertEqual(len(view['tables']), 6)
