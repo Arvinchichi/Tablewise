@@ -311,6 +311,19 @@ async function inPlaceChecks(failures) {
         if (ticks.length < 4) failures.push('insight: chart has ' + ticks.length + ' axis ticks, expected a labelled grid');
         const slices = collect(document.getElementById('view'), (node) => (node.className || '').includes('slice'));
         if (!slices.length) failures.push('insight: no pie slices for booking sources');
+        // Buttons inside <label> nominate the first button as the labelled control;
+        // browsers can then mirror hover onto it (e.g. 7 days stays lit).
+        const presets = collect(document.getElementById('view'), (node) => node.tagName === 'BUTTON' && (node.className || '').includes('preset'));
+        if (presets.length !== 4) failures.push('insight: expected 4 quick-range presets, found ' + presets.length);
+        else {
+          let node = presets[0].parentNode;
+          let inLabel = false;
+          while (node) {
+            if (node.tagName === 'LABEL') { inLabel = true; break; }
+            node = node.parentNode;
+          }
+          if (inLabel) failures.push('insight: quick-range buttons are wrapped in a <label>');
+        }
       }
       if (check.route === 'settings') {
         const periods = collect(document.getElementById('view'), (node) => (node.className || '').includes('period'));
@@ -319,6 +332,8 @@ async function inPlaceChecks(failures) {
         if (!removes.length) failures.push('settings: service periods cannot be removed');
       }
       if (check.route === 'bookings') {
+        const guestFlags = collect(document.getElementById('view'), (node) => (node.className || '').includes('guest-badges'));
+        if (!guestFlags.length) failures.push('bookings: guest history badges are not grouped for wrapping');
         // Opening a booking is the path every outcome goes through; render it for real.
         if (!clickByText(document.getElementById('view'), 'Details')) {
           failures.push('bookings: no Details button to open');

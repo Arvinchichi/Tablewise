@@ -97,6 +97,9 @@
 
 .slot-panel h2 { margin-bottom: 12px; }
 .slot-controls { margin-bottom: 16px; }
+/* Four controls share one row on wide screens; the sitting and meal chips are
+   the widest, so trim their side padding before the grid drops to two columns. */
+.slot-controls .chip { padding-left: 10px; padding-right: 10px; }
 .slot-strip {
   display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 10px;
   scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch;
@@ -216,6 +219,12 @@
   .filter-grid-split { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .filter-grid-split .span-3 { grid-column: span 1; }
   .filter-grid-split .span-6 { grid-column: span 2; }
+}
+
+/* Four controls leave the sitting/meal chip groups too narrow below this width
+   to keep 60/90/120 min and Any/Lunch/Dinner on one line. */
+@media (min-width: 761px) and (max-width: 1100px) {
+  .slot-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 760px) {

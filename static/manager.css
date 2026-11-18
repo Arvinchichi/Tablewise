@@ -79,6 +79,13 @@
 
 .filters { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-bottom: var(--gap); }
 .filters .field { min-width: 160px; }
+
+/* Ledger guest cell: keep the name and note aligned, then give history badges
+   an explicit gap so they wrap as whole chips instead of looking squeezed. */
+.guest-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.guest-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.guest-head .badge,
+.guest-badges .badge { padding: 2px 6px; white-space: nowrap; }
 .group-cell {
   background: var(--accent-soft); color: var(--accent); font-size: 12px;
   letter-spacing: .6px; text-transform: uppercase; padding: 8px 14px;

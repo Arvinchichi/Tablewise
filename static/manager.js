@@ -466,14 +466,17 @@
           const tr = el('tr');
           tr.append(el('td', TW.clock(row.start_at) + ' – ' + TW.clock(row.end_at), null, { 'data-label': 'When' }));
           const guestCell = el('td', null, null, { 'data-label': 'Guest' });
-          guestCell.append(el('strong', row.guest.name));
+          const guestHead = el('div', null, 'guest-head');
+          guestHead.append(el('strong', row.guest.name));
           if (row.note) {
             const marker = badge('Note', 'warn');
             marker.title = row.note;
-            guestCell.append(document.createTextNode(' '), marker);
+            guestHead.append(marker);
           }
-          guestCell.append(el('div'));
-          guestBadges(row.guest).forEach((b) => guestCell.lastChild.append(b));
+          guestCell.append(guestHead);
+          const guestFlags = el('div', null, 'guest-badges');
+          guestBadges(row.guest).forEach((b) => guestFlags.append(b));
+          guestCell.append(guestFlags);
           tr.append(guestCell);
           tr.append(el('td', row.label + ' · ' + row.capacity, null, { 'data-label': 'Table' }));
           tr.append(el('td', String(row.party_size), null, { 'data-label': 'Party' }));
@@ -657,7 +660,7 @@
 
     const controls = el('form', null, 'filters');
     controls.setAttribute('aria-label', 'Reporting window');
-    const presets = el('div', null, 'presets');
+    const presets = el('div', null, 'presets', { role: 'group', 'aria-labelledby': 'insight-quick-label' });
     const chips = [];
     [7, 14, 30, 90].forEach((days) => {
       const chip = button(days + ' days', 'preset', () => {
@@ -668,7 +671,12 @@
       chips.push({ days: days, node: chip });
       presets.append(chip);
     });
-    controls.append(TW.field('Quick range', presets));
+    /* A group of buttons must not be wrapped in <label>: the label nominates its
+       first button as the labelled control, and browsers can mirror hover onto
+       that button (e.g. 7 days staying lit while 90 days is hovered). */
+    const quick = el('div', null, 'field');
+    quick.append(el('span', 'Quick range', 'field-label', { id: 'insight-quick-label' }), presets);
+    controls.append(quick);
     const from = el('input', null, null, { type: 'date', id: 'insight-from', value: data.from, max: data.to });
     const to = el('input', null, null, { type: 'date', id: 'insight-to', value: data.to, max: data.to });
     controls.append(TW.field('From', from), TW.field('To', to));
