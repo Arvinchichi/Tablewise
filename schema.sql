@@ -69,7 +69,10 @@ CREATE TABLE risk_profiles(user_id INTEGER PRIMARY KEY REFERENCES users(id), com
 CREATE TABLE waitlist_requests(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), date TEXT NOT NULL CHECK(date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'), from_min INTEGER NOT NULL CHECK(from_min BETWEEN 0 AND 1439), to_min INTEGER NOT NULL CHECK(to_min BETWEEN 1 AND 1440), party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20), note TEXT CHECK(note IS NULL OR length(note)<=500), status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','notified','fulfilled','expired')), created_at TEXT NOT NULL CHECK(created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'), CHECK(to_min>from_min));
 CREATE INDEX idx_waitlist_restaurant ON waitlist_requests(restaurant_id,date,status);
 CREATE TRIGGER booking_capacity BEFORE INSERT ON reservations WHEN NEW.party_size>(SELECT capacity FROM dining_tables WHERE id=NEW.table_id) BEGIN SELECT RAISE(ABORT,'Table capacity exceeded'); END;
-CREATE TRIGGER booking_overlap BEFORE INSERT ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
+-- status<>'cancelled' instead of an IN list: SQLite 3.38.4 (shipped with
+-- Python 3.11 on Windows) can return false overlaps for IN(...) plus a range
+-- on the covering index, which blocks otherwise free tables after ANALYZE.
+CREATE TRIGGER booking_overlap BEFORE INSERT ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE table_id=NEW.table_id AND status<>'cancelled' AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
 -- Rescheduling and party-size changes must face the same rules as insertion.
 CREATE TRIGGER booking_capacity_update BEFORE UPDATE OF party_size,table_id ON reservations WHEN NEW.party_size>(SELECT capacity FROM dining_tables WHERE id=NEW.table_id) BEGIN SELECT RAISE(ABORT,'Table capacity exceeded'); END;
 -- The denormalised venue must always equal the venue that owns the table, so no
@@ -89,7 +92,8 @@ BEGIN SELECT RAISE(ABORT,'That sitting length is not offered by the venue'); END
 CREATE TRIGGER booking_duration_update BEFORE UPDATE OF start_at,end_at,restaurant_id ON reservations
 WHEN NEW.duration_min NOT IN (SELECT minutes FROM venue_durations WHERE restaurant_id=NEW.restaurant_id)
 BEGIN SELECT RAISE(ABORT,'That sitting length is not offered by the venue'); END;
-CREATE TRIGGER booking_overlap_update BEFORE UPDATE OF start_at,end_at,table_id,status ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE id<>NEW.id AND table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
+-- The UPDATE counterpart uses the same predicate for the same reason.
+CREATE TRIGGER booking_overlap_update BEFORE UPDATE OF start_at,end_at,table_id,status ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE id<>NEW.id AND table_id=NEW.table_id AND status<>'cancelled' AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
 -- A sitting must sit entirely inside one service period of its venue's weekday, and
 -- inside a single local day. Enforced here as well as in the API so no writer (seed
 -- script, import, ad-hoc SQL) can create a bar that falls outside opening hours.
@@ -117,4 +121,4 @@ WHEN NOT EXISTS (
     AND p.close_min>=CAST(strftime('%H',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)
 )
 BEGIN SELECT RAISE(ABORT,'Outside service hours'); END;
-PRAGMA user_version=9;
+PRAGMA user_version=10;

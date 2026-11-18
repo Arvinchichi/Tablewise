@@ -11,7 +11,7 @@ python app.py
 
 打开 http://127.0.0.1:8000 。Windows 可将 `python` 替换为 `py`。
 
-数据量有两种档位。默认 `--init` 是下面表格里的演示数据（10 条预约，便于逐条讲解）；要压数据、看真实查询耗时，用大数据档：
+数据量有两种档位。默认 `--init` 是下面表格里的演示数据（9 条预约，便于逐条讲解）；要压数据、看真实查询耗时，用大数据档：
 
 ```sh
 python app.py --init --profile large
@@ -48,7 +48,7 @@ python app.py --init --profile large
 - `app.py`：WSGI HTTP/API、认证、角色权限、业务事务、时间轴/待办/洞察计算与演示数据。
 - `schema.sql`：关系模式、约束、索引、容量与重叠触发器（含 UPDATE）、**营业时段触发器**（按餐厅时区换算本地星期与分钟）、营业时段/坐席时长与候补表。
 - `static/`：`index.html` 外壳 + `core.js`（请求/路由/反馈/覆盖层）+ `manager.js` + `customer.js` + `base.css`/`manager.css`/`customer.css`，无外部资源。
-- `tests/`：61 项测试，按角色拆成 `test_booking`、`test_permissions`、`test_manager`、`test_settings`、`test_customer`、`test_http`；`test_ui.py` 用 `tests/js/` 里的最小 DOM 把每个视图渲染一遍，检查坐标轴、饼图、时段列表，并断言「筛选/换时长时页面不得被清空重建」（未安装 Node 时自动跳过，应用本身不依赖 Node）。
+- `tests/`：62 项测试，按角色拆成 `test_booking`、`test_permissions`、`test_manager`、`test_settings`、`test_customer`、`test_http`；`test_ui.py` 用 `tests/js/` 里的最小 DOM 把每个视图渲染一遍，检查坐标轴、饼图、时段列表，并断言「筛选/换时长时页面不得被清空重建」（未安装 Node 时自动跳过，应用本身不依赖 Node）。
 - `benchmark.py`：确定性模拟数据生成与查询效率评测；不修改应用数据库。
 - `seed_bulk.py`：`--profile large` 的确定性大数据生成器（固定种子 42，遵守全部触发器）。
 - `bench_db.py`：走真实请求路径（`dispatch`）的性能评测，输出 JSON 供前后对比；`docs/bench/` 保留每次优化的实测结果。

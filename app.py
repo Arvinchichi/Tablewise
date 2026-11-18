@@ -14,7 +14,7 @@ from socketserver import ThreadingMixIn
 
 ROOT = Path(__file__).parent
 DB = os.environ.get('DATABASE_PATH', str(ROOT / 'restaurant.db'))
-SCHEMA_VERSION = 9  # v9 pins the timestamp format, note length, and named the attendance insert columns.
+SCHEMA_VERSION = 10  # v10: overlap triggers avoid an SQLite 3.38 IN+range planner bug.
 SESSIONS = {}  # Single-process demo sessions; restart requires login again.
 DURATIONS = (60, 90, 120)  # the sittings a venue may sell
 GRIDS = (15, 30, 45, 60, 90, 120)  # allowed spacing of offered start times
@@ -613,7 +613,11 @@ def dispatch(path, method, data, user, db):
             require(party <= row['capacity'], 409, 'Table capacity exceeded')
             require_duration(db, row['restaurant'], minutes)
             require(service_period_for(db, row['restaurant'], start, end), 409, 'The restaurant is closed at that time')
-            busy = db.execute("SELECT COUNT(*) FROM reservations WHERE table_id=? AND status IN ('booked','attended','no_show') AND start_at<? AND end_at>?", (table, end, start)).fetchone()[0]
+            # `status<>'cancelled'` is equivalent to the three live/completed
+            # statuses and avoids an SQLite 3.38 (Python 3.11) planner bug:
+            # an IN list followed by a range on the covering overlap index can
+            # report a free table as taken once ANALYZE has run.
+            busy = db.execute("SELECT COUNT(*) FROM reservations WHERE table_id=? AND status<>'cancelled' AND start_at<? AND end_at>?", (table, end, start)).fetchone()[0]
             require(not busy, 409, 'Table already booked')
             note = str(data.get('note') or '').strip()[:200] or None
             rid = db.execute('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,note) VALUES(?,?,?,?,?,?,?)', (uid, table, row['restaurant'], start, end, party, note)).lastrowid
@@ -706,7 +710,8 @@ def dispatch(path, method, data, user, db):
         require(service_period_for(db, row['restaurant_id'], start, end), 409, 'The restaurant is closed at that time')
         db.execute('BEGIN IMMEDIATE')
         try:
-            busy = db.execute("SELECT COUNT(*) FROM reservations WHERE id<>? AND table_id=? AND status IN ('booked','attended','no_show') AND start_at<? AND end_at>?", (row['id'], table, end, start)).fetchone()[0]
+            # Same SQLite 3.38 planner workaround as the insert path above.
+            busy = db.execute("SELECT COUNT(*) FROM reservations WHERE id<>? AND table_id=? AND status<>'cancelled' AND start_at<? AND end_at>?", (row['id'], table, end, start)).fetchone()[0]
             require(not busy, 409, 'Table already booked')
             # A confirmation was for the old time; the guest has to agree to the new one.
             db.execute('UPDATE reservations SET start_at=?,end_at=?,table_id=?,party_size=?,confirmed_at=NULL,confirmed_by=NULL WHERE id=?',
