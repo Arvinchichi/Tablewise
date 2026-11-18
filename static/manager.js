@@ -267,9 +267,9 @@
 
     const strip = el('div', null, 'kpis');
     append(strip,
-      kpi('Today bookings', dash.today.bookings),
-      kpi('Guests expected', dash.today.guests),
-      kpi('Seats used', dash.today.seats_used + ' / ' + dash.today.seats_total, Math.round((dash.today.seats_used / (dash.today.seats_total || 1)) * 100) + '% of the room'),
+      kpi('Today bookings', dash.today.bookings, dash.today.remaining_bookings + ' still to come'),
+      kpi('Guests today', dash.today.guests, dash.today.remaining_guests + ' still to come'),
+      kpi('Seats now', dash.today.seats_used + ' / ' + dash.today.seats_total, Math.round((dash.today.seats_used / (dash.today.seats_total || 1)) * 100) + '% of the room'),
       kpi('Needs attention', dash.today.pending, waitlist.requests.length + ' on the waiting list'));
     view.append(strip);
 

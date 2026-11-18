@@ -19,6 +19,23 @@ class ManagerTests(ApiCase):
         self.assertEqual((data['flagged_customers'], data['customers']), (1, 1))
         self.assertNotIn('user_id', data)
 
+    def test_today_kpi_covers_the_whole_day_not_only_what_is_left(self):
+        """The KPI must not shrink as outcomes are recorded (the timeline does not)."""
+        recorded = self.unresolved_booking(table=4)  # 11:30-12:30, still booked at 12:40
+        before = self.call('dashboard', user=self.manager)['today']
+        # Today: the seeded noon sitting (4 guests) plus this one (2); the cancelled
+        # evening booking is not trade and must not be counted.
+        self.assertEqual((before['bookings'], before['guests']), (2, 6))
+        self.assertEqual(before['remaining_bookings'], 0, 'both sittings have already started')
+        self.assertEqual(before['seats_used'], 4, 'only the noon sitting is on the floor at 12:40')
+
+        self.call('status', {'id': recorded, 'status': 'attended'}, method='POST', user=self.manager)
+        after = self.call('dashboard', user=self.manager)['today']
+        self.assertEqual((after['bookings'], after['guests']), (2, 6), 'recording an outcome must not delete the trade')
+        self.assertEqual(after['pending'], before['pending'] - 1)
+        self.assertEqual(len(self.call('timeline', user=self.manager)['bookings']), after['bookings'],
+                         'the KPI and the timeline must describe the same day')
+
     def test_todo_list_puts_late_and_unrecorded_bookings_first(self):
         self.unresolved_booking(table=4)
         kinds = [a['kind'] for a in self.call('actions', user=self.manager)['actions']]

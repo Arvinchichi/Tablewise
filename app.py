@@ -989,15 +989,25 @@ def dispatch(path, method, data, user, db):
         today = local_today(db, restaurant)
         day_start = to_utc(dt.datetime.combine(today, dt.time(0, 0)), off).isoformat(timespec='minutes')
         day_end = to_utc(dt.datetime.combine(today + dt.timedelta(days=1), dt.time(0, 0)), off).isoformat(timespec='minutes')
-        today_rows = shape_rows(db, db.execute(RESERVATION_SELECT + "WHERE r.restaurant_id=? AND r.status='booked' AND r.start_at<? AND r.end_at>? ORDER BY r.start_at",
-                                               (restaurant, day_end, day_start)), restaurant)
+        # The whole day, not only what is still ahead: a booking recorded an hour ago
+        # is still part of today's trade. Counting only `booked` rows made the KPI
+        # fall to zero as the shift went on, contradicting the timeline and
+        # "Handled today" on the same screen.
+        day_rows = shape_rows(db, db.execute(
+            RESERVATION_SELECT + "WHERE r.restaurant_id=? AND r.status!='cancelled' AND r.start_at<? AND r.end_at>? ORDER BY r.start_at",
+            (restaurant, day_end, day_start)), restaurant)
+        remaining = [r for r in day_rows if r['status'] == 'booked' and r['start_at'] >= stamp]
+        seated = [r for r in day_rows if r['start_at'] <= stamp < r['end_at']]
         seats_total = db.execute('SELECT COALESCE(SUM(capacity),0) FROM dining_tables WHERE restaurant_id=? AND active=1', (restaurant,)).fetchone()[0]
         periods = [dict(r) for r in db.execute('SELECT label,open_min,close_min FROM service_periods WHERE restaurant_id=? AND weekday=? ORDER BY open_min', (restaurant, today.weekday()))]
-        result['today'] = {'date': today.isoformat(), 'offset_min': off, 'bookings': len(today_rows),
-                           'guests': sum(r['party_size'] for r in today_rows),
+        result['today'] = {'date': today.isoformat(), 'offset_min': off,
+                           'bookings': len(day_rows),
+                           'guests': sum(r['party_size'] for r in day_rows),
+                           'remaining_bookings': len(remaining),
+                           'remaining_guests': sum(r['party_size'] for r in remaining),
                            'seats_total': seats_total,
-                           'seats_used': sum(r['party_size'] for r in today_rows),
-                           'pending': len(build_actions(today_rows, off)),
+                           'seats_used': sum(r['party_size'] for r in seated),
+                           'pending': len(build_actions(day_rows, off)),
                            'periods': periods}
         result['rule'] = guest_rule()
         return result
