@@ -276,6 +276,9 @@ def init_db():
                    ((today + dt.timedelta(days=1)).isoformat(), 1140, 1200, 2, 'Any table near the window.', 'active', now().isoformat(timespec='minutes')))
         refresh_risk(db, 1)
         db.commit()
+        # Give the planner real statistics instead of its built-in guesses; on a
+        # freshly seeded database sqlite_stat1 would otherwise not exist at all.
+        db.execute('ANALYZE')
     finally:
         db.close()
 
@@ -295,6 +298,7 @@ def init_large(venues=12, customers=500, days=730, bookings=60000):
                                       now_utc=now(), venues=venues, customers=customers,
                                       days=days, bookings=bookings)
         db.commit()
+        db.execute('ANALYZE')
     finally:
         db.close()
     return counts
