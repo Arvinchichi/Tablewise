@@ -14,7 +14,7 @@ from socketserver import ThreadingMixIn
 
 ROOT = Path(__file__).parent
 DB = os.environ.get('DATABASE_PATH', str(ROOT / 'restaurant.db'))
-SCHEMA_VERSION = 8  # v8 records when the guest booked (lead time, channel conversion, retries).
+SCHEMA_VERSION = 9  # v9 pins the timestamp format, note length, and named the attendance insert columns.
 SESSIONS = {}  # Single-process demo sessions; restart requires login again.
 DURATIONS = (60, 90, 120)  # the sittings a venue may sell
 GRIDS = (15, 30, 45, 60, 90, 120)  # allowed spacing of offered start times
@@ -252,7 +252,7 @@ def init_db():
             start = to_utc(dt.datetime.combine(today - dt.timedelta(days=i + 1), dt.time(12, 0)), 480)
             res = db.execute('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status,source) VALUES(1,1,?,?,?,2,?,?)',
                              (table_venue(db, 1), start.isoformat(timespec='minutes'), (start + dt.timedelta(hours=1)).isoformat(timespec='minutes'), status, source)).lastrowid
-            db.execute('INSERT INTO attendance_records VALUES(?,?,2,?)', (res, status, now().isoformat(timespec='minutes')))
+            db.execute('INSERT INTO attendance_records(reservation_id,outcome,recorded_by,recorded_at) VALUES(?,?,2,?)', (res, status, now().isoformat(timespec='minutes')))
         # Upcoming bookings give each manager dashboard something to act on.
         upcoming = [(2, 2, 1, 1, 18, 0, 90, 'Anniversary — a candle on the table please.', 'online'),
                     (5, 4, 1, 2, 19, 30, 90, None, 'online'),
@@ -729,7 +729,7 @@ def dispatch(path, method, data, user, db):
                 require(status in ('attended', 'no_show'), 400, 'Invalid attendance status')
                 cutoff = row['end_at'] if status == 'no_show' else row['start_at']
                 require(cutoff <= stamp, 409, 'Too early to record this outcome')
-                db.execute('INSERT INTO attendance_records VALUES(?,?,?,?)', (row['id'], status, uid, stamp))
+                db.execute('INSERT INTO attendance_records(reservation_id,outcome,recorded_by,recorded_at) VALUES(?,?,?,?)', (row['id'], status, uid, stamp))
             db.execute('UPDATE reservations SET status=? WHERE id=?', (status, row['id']))
             refresh_risk(db, row['user_id'])
             db.commit()

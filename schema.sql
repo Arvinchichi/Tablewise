@@ -30,20 +30,25 @@ CREATE TABLE reservations(
   -- Denormalised from dining_tables so every venue-scoped query is one index
   -- range instead of a probe per table. Kept honest by reservation_venue_guard.
   restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
-  start_at TEXT NOT NULL,
-  end_at TEXT NOT NULL,
+  -- Every timestamp is 'YYYY-MM-DDTHH:MM' and the ordering rules (end_at>start_at,
+  -- the overlap trigger, the service-window trigger) compare them as TEXT. A writer
+  -- that used a different rendering would silently defeat all of them, so the
+  -- format itself is a constraint now.
+  start_at TEXT NOT NULL CHECK(start_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'),
+  end_at TEXT NOT NULL CHECK(end_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'),
   -- The sitting length, derived once so constraints and reports never recompute
   -- it from two timestamps (and so it can be indexed or grouped on directly).
   duration_min INTEGER GENERATED ALWAYS AS
     (CAST(round((julianday(end_at)-julianday(start_at))*1440) AS INTEGER)) STORED,
   party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20),
   status TEXT NOT NULL DEFAULT 'booked' CHECK(status IN ('booked','cancelled','attended','no_show')),
-  note TEXT,
+  note TEXT CHECK(note IS NULL OR length(note)<=500),
   source TEXT NOT NULL DEFAULT 'online' CHECK(source IN ('online','phone','walk_in')),
   -- When the guest booked (UTC, same format as the other timestamps). Lead-time
   -- analysis, channel conversion and duplicate-booking investigations all need it,
   -- and it cannot be reconstructed once the row exists.
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M','now')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M','now'))
+    CHECK(created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'),
   -- The manager called the guest and the time is settled. Cleared when the time moves.
   confirmed_at TEXT,
   confirmed_by INTEGER REFERENCES users(id),
@@ -58,10 +63,10 @@ CREATE INDEX idx_res_venue_start ON reservations(restaurant_id,start_at);
 CREATE INDEX idx_res_venue_status_start ON reservations(restaurant_id,status,start_at DESC,id DESC);
 -- The per-guest badge inside a venue: covering lookup, no table join.
 CREATE INDEX idx_res_user_venue_status ON reservations(user_id,restaurant_id,status);
-CREATE TABLE attendance_records(reservation_id INTEGER PRIMARY KEY REFERENCES reservations(id), outcome TEXT NOT NULL CHECK(outcome IN ('attended','no_show')), recorded_by INTEGER NOT NULL REFERENCES users(id), recorded_at TEXT NOT NULL);
+CREATE TABLE attendance_records(reservation_id INTEGER PRIMARY KEY REFERENCES reservations(id), outcome TEXT NOT NULL CHECK(outcome IN ('attended','no_show')), recorded_by INTEGER NOT NULL REFERENCES users(id), recorded_at TEXT NOT NULL CHECK(recorded_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'));
 CREATE TABLE risk_profiles(user_id INTEGER PRIMARY KEY REFERENCES users(id), completed INTEGER NOT NULL, no_shows INTEGER NOT NULL, flagged INTEGER NOT NULL CHECK(flagged IN (0,1)), updated_at TEXT NOT NULL);
 -- A request to be told when a matching slot opens. Never holds a table.
-CREATE TABLE waitlist_requests(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), date TEXT NOT NULL, from_min INTEGER NOT NULL CHECK(from_min BETWEEN 0 AND 1439), to_min INTEGER NOT NULL CHECK(to_min BETWEEN 1 AND 1440), party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20), note TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','notified','fulfilled','expired')), created_at TEXT NOT NULL, CHECK(to_min>from_min));
+CREATE TABLE waitlist_requests(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), restaurant_id INTEGER NOT NULL REFERENCES restaurants(id), date TEXT NOT NULL CHECK(date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'), from_min INTEGER NOT NULL CHECK(from_min BETWEEN 0 AND 1439), to_min INTEGER NOT NULL CHECK(to_min BETWEEN 1 AND 1440), party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20), note TEXT CHECK(note IS NULL OR length(note)<=500), status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','notified','fulfilled','expired')), created_at TEXT NOT NULL CHECK(created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'), CHECK(to_min>from_min));
 CREATE INDEX idx_waitlist_restaurant ON waitlist_requests(restaurant_id,date,status);
 CREATE TRIGGER booking_capacity BEFORE INSERT ON reservations WHEN NEW.party_size>(SELECT capacity FROM dining_tables WHERE id=NEW.table_id) BEGIN SELECT RAISE(ABORT,'Table capacity exceeded'); END;
 CREATE TRIGGER booking_overlap BEFORE INSERT ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
@@ -112,4 +117,4 @@ WHEN NOT EXISTS (
     AND p.close_min>=CAST(strftime('%H',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)
 )
 BEGIN SELECT RAISE(ABORT,'Outside service hours'); END;
-PRAGMA user_version=8;
+PRAGMA user_version=9;
