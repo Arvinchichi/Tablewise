@@ -32,6 +32,10 @@ CREATE TABLE reservations(
   restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
   start_at TEXT NOT NULL,
   end_at TEXT NOT NULL,
+  -- The sitting length, derived once so constraints and reports never recompute
+  -- it from two timestamps (and so it can be indexed or grouped on directly).
+  duration_min INTEGER GENERATED ALWAYS AS
+    (CAST(round((julianday(end_at)-julianday(start_at))*1440) AS INTEGER)) STORED,
   party_size INTEGER NOT NULL CHECK(party_size BETWEEN 1 AND 20),
   status TEXT NOT NULL DEFAULT 'booked' CHECK(status IN ('booked','cancelled','attended','no_show')),
   note TEXT,
@@ -67,6 +71,15 @@ BEGIN SELECT RAISE(ABORT,'Reservation venue does not match its table'); END;
 CREATE TRIGGER reservation_venue_guard_update BEFORE UPDATE OF table_id,restaurant_id ON reservations
 WHEN NEW.restaurant_id<>(SELECT restaurant_id FROM dining_tables WHERE id=NEW.table_id)
 BEGIN SELECT RAISE(ABORT,'Reservation venue does not match its table'); END;
+-- A venue may only sell the sittings it advertises. Checked on the write, not by a
+-- foreign key, so a venue can still retire a duration its history already uses
+-- (the settings page does exactly that); the check then only applies to new writes.
+CREATE TRIGGER booking_duration BEFORE INSERT ON reservations
+WHEN NEW.duration_min NOT IN (SELECT minutes FROM venue_durations WHERE restaurant_id=NEW.restaurant_id)
+BEGIN SELECT RAISE(ABORT,'That sitting length is not offered by the venue'); END;
+CREATE TRIGGER booking_duration_update BEFORE UPDATE OF start_at,end_at,restaurant_id ON reservations
+WHEN NEW.duration_min NOT IN (SELECT minutes FROM venue_durations WHERE restaurant_id=NEW.restaurant_id)
+BEGIN SELECT RAISE(ABORT,'That sitting length is not offered by the venue'); END;
 CREATE TRIGGER booking_overlap_update BEFORE UPDATE OF start_at,end_at,table_id,status ON reservations WHEN NEW.status='booked' AND EXISTS(SELECT 1 FROM reservations WHERE id<>NEW.id AND table_id=NEW.table_id AND status IN ('booked','attended','no_show') AND start_at<NEW.end_at AND end_at>NEW.start_at) BEGIN SELECT RAISE(ABORT,'Table already booked'); END;
 -- A sitting must sit entirely inside one service period of its venue's weekday, and
 -- inside a single local day. Enforced here as well as in the API so no writer (seed
@@ -95,4 +108,4 @@ WHEN NOT EXISTS (
     AND p.close_min>=CAST(strftime('%H',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)
 )
 BEGIN SELECT RAISE(ABORT,'Outside service hours'); END;
-PRAGMA user_version=6;
+PRAGMA user_version=7;

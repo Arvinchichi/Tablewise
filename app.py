@@ -14,7 +14,7 @@ from socketserver import ThreadingMixIn
 
 ROOT = Path(__file__).parent
 DB = os.environ.get('DATABASE_PATH', str(ROOT / 'restaurant.db'))
-SCHEMA_VERSION = 6  # v6 keeps only the index that measured a win and drops the unused start_at index.
+SCHEMA_VERSION = 7  # v7 derives the sitting length and refuses sittings the venue does not sell.
 SESSIONS = {}  # Single-process demo sessions; restart requires login again.
 DURATIONS = (60, 90, 120)  # the sittings a venue may sell
 GRIDS = (15, 30, 45, 60, 90, 120)  # allowed spacing of offered start times
@@ -327,7 +327,8 @@ def interval(data):
 
 
 RESERVATION_SELECT = (
-    "SELECT r.*,s.name restaurant,t.label,t.capacity,u.name guest_name,"
+    "SELECT r.id,r.user_id,r.table_id,r.restaurant_id,r.start_at,r.end_at,r.party_size,r.status,r.note,"
+    "r.source,r.confirmed_at,r.confirmed_by,s.name restaurant,t.label,t.capacity,u.name guest_name,"
     "(SELECT COUNT(*) FROM reservations h WHERE h.user_id=r.user_id AND h.restaurant_id=r.restaurant_id AND h.status='attended') guest_visits "
     "FROM reservations r JOIN dining_tables t ON t.id=r.table_id JOIN restaurants s ON s.id=r.restaurant_id "
     "JOIN users u ON u.id=r.user_id ")
