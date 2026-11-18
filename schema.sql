@@ -44,9 +44,10 @@ CREATE TABLE reservations(
 );
 CREATE INDEX idx_booking_overlap ON reservations(table_id,status,start_at,end_at);
 CREATE INDEX idx_user_history ON reservations(user_id,start_at DESC);
-CREATE INDEX idx_reservation_window ON reservations(start_at,status);
 -- Venue-scoped reads: timeline, ledger, dashboard, insights, waitlist checks.
 CREATE INDEX idx_res_venue_start ON reservations(restaurant_id,start_at);
+-- The dashboard's "booked from now on" counter and the ledger's status filter.
+CREATE INDEX idx_res_venue_status_start ON reservations(restaurant_id,status,start_at DESC,id DESC);
 -- The per-guest badge inside a venue: covering lookup, no table join.
 CREATE INDEX idx_res_user_venue_status ON reservations(user_id,restaurant_id,status);
 CREATE TABLE attendance_records(reservation_id INTEGER PRIMARY KEY REFERENCES reservations(id), outcome TEXT NOT NULL CHECK(outcome IN ('attended','no_show')), recorded_by INTEGER NOT NULL REFERENCES users(id), recorded_at TEXT NOT NULL);
@@ -94,4 +95,4 @@ WHEN NOT EXISTS (
     AND p.close_min>=CAST(strftime('%H',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)
 )
 BEGIN SELECT RAISE(ABORT,'Outside service hours'); END;
-PRAGMA user_version=5;
+PRAGMA user_version=6;
