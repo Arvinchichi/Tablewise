@@ -13,6 +13,7 @@ erDiagram
   RESTAURANTS ||--o{ SERVICE_PERIODS : opens
   RESTAURANTS ||--o{ VENUE_DURATIONS : sells
   RESTAURANTS ||--o{ WAITLIST_REQUESTS : receives
+  RESTAURANTS ||--o{ RESERVATIONS : "hosts (denormalised)"
   USERS ||--o{ RESERVATIONS : makes
   USERS ||--o{ WAITLIST_REQUESTS : asks
   DINING_TABLES ||--o{ RESERVATIONS : allocated
@@ -21,6 +22,13 @@ erDiagram
 ```
 
 实体表以用户、餐厅、餐桌、营业时段、预约为中心，字段依赖主键，按 3NF 组织。餐厅与经理是 1:N：关系落在 `users.restaurant_id` 外键；`CHECK((role='manager')=(restaurant_id IS NOT NULL))` 把角色与归属的一致性交给数据库。`service_periods` 按「周几 + 餐段」存本地分钟数，一家餐厅一周最多 14 条；`venue_durations` 是一张只含「这家店卖哪几种坐席时长」的多值表（60/90/120），`restaurants.slot_interval_min` 存起始时间的网格（15–120 分钟）。`dining_tables.active` 是软删除，保留历史预约外键。`waitlist_requests` 只是「有空位请通知我」的请求，**不占用桌位**，因此与 `reservations` 没有外键关系。`attendance_records` 与预约状态是有意的受控冗余；`risk_profiles` 是有意的反规范化缓存；`reservations.confirmed_at/confirmed_by` 与 `status` 正交——「餐厅已确认」不是生命周期状态，取消/改期后仍要能单独判断。
+
+`reservations` 有两处刻意的反规范化，都由数据库守住一致性：
+
+- `restaurant_id` 复制自所属餐桌。门店维度查询（时间线、台账、看板、洞察）因此是一次索引范围扫描，而不是「枚举该店的台、再逐台回查」。两个守卫触发器（插入、改台/改门店）保证它永远等于 `dining_tables.restaurant_id`，种子脚本或手工 SQL 都绕不过。
+- `duration_min` 是 `julianday` 差值的 STORED 生成列，`booking_duration` 触发器要求它属于该店在售时长。不用复合外键，是为了保留「退役某个时长」的自由（设置页会删掉历史仍在用的时长），校验只发生在写预约时。
+
+`created_at` 记录下单时刻（UTC，与其它时间戳同格式）：提前预订天数、渠道转化、重复提交排查都需要它，且事后无法补算。
 
 ## Time model
 
@@ -95,20 +103,20 @@ erDiagram
 SELECT * FROM reservations WHERE user_id = 1 ORDER BY start_at DESC LIMIT 20;
 
 -- A manager's ledger: every booking of the restaurant the manager belongs to.
-SELECT r.* FROM reservations r JOIN dining_tables t ON t.id = r.table_id
-WHERE t.restaurant_id = ? ORDER BY r.start_at DESC LIMIT 200;
+-- No table join is needed for the filter: idx_res_venue_status_start covers it.
+SELECT * FROM reservations WHERE restaurant_id = ? ORDER BY start_at DESC LIMIT 200;
 
--- Today's timeline for one venue (idx_reservation_window on start_at,status).
-SELECT r.*, t.label FROM reservations r JOIN dining_tables t ON t.id = r.table_id
-WHERE t.restaurant_id = ? AND r.status <> 'cancelled'
-  AND r.start_at < ? AND r.end_at > ? ORDER BY r.start_at;
+-- Today's timeline for one venue (idx_res_venue_start on restaurant_id,start_at).
+SELECT * FROM reservations
+WHERE restaurant_id = ? AND status <> 'cancelled'
+  AND start_at < ? AND end_at > ? ORDER BY start_at;
 
 -- Per-guest outcome counts for one venue, most recent 20 each (SQLite window function).
 SELECT user_id, COUNT(*) completed, SUM(no_show) no_shows FROM (
   SELECT h.user_id, (h.status='no_show') no_show,
          ROW_NUMBER() OVER (PARTITION BY h.user_id ORDER BY h.start_at DESC, h.id DESC) rn
-  FROM reservations h JOIN dining_tables ht ON ht.id = h.table_id
-  WHERE ht.restaurant_id = ? AND h.status IN ('attended','no_show')
+  FROM reservations h
+  WHERE h.restaurant_id = ? AND h.status IN ('attended','no_show')
 ) WHERE rn <= 20 GROUP BY user_id;
 
 -- A table's overlapping active allocations; parameters are UTC.
@@ -133,11 +141,15 @@ WHERE NOT EXISTS (
 );
 
 -- "Needs you now" from the other side: booked, never confirmed, already ended.
-SELECT r.id, r.start_at FROM reservations r JOIN dining_tables t ON t.id = r.table_id
-WHERE t.restaurant_id = ? AND r.status = 'booked' AND r.confirmed_at IS NULL AND r.end_at <= ?;
+SELECT id, start_at FROM reservations
+WHERE restaurant_id = ? AND status = 'booked' AND confirmed_at IS NULL AND end_at <= ?;
 ```
 
-组合索引可缩小候选范围，但重叠查询的两个范围条件不能同时完整利用 B-tree，应在真实数据分布下用 EXPLAIN QUERY PLAN 和基准测量确认收益。
+索引与计划是在 6 万行数据上量出来的，不是按 DDL 猜的：逐条 `DROP INDEX` 再测之后，只有 `idx_res_venue_start`、`idx_res_venue_status_start`、`idx_res_user_venue_status` 三条留了下来，其中「按台 + start_at」那条反而让可订时段查询慢了一倍（覆盖索引变回表）。台账的最终计划依赖 `ANALYZE` 的统计信息，所以每次 `--init` 末尾都会执行 `ANALYZE`。完整的前后数据、被否决的候选与复现命令见 [`docs/db-optimization-report.md`](docs/db-optimization-report.md)。
+
+## Performance notes
+
+大数据档（`python app.py --init --profile large`）用于压测与演示：12 店、144 台、515 个账号、约 6 万条预约。`bench_db.py` 走 `dispatch()` 的真实请求路径取样，输出 JSON 便于逐次对比。在这份数据上，优化前后：台账首页 396 → 38 ms、深翻页 1780 → 34 ms、时间轴 17.0 → 13.7 ms，写路径不变（12.0 ms）。
 
 ## Security and scope
 

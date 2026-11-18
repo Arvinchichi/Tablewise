@@ -41,6 +41,8 @@ python app.py --init --profile large
 
 `service_periods` 用「周几 + 本地起止分钟」表达营业时间，由设置页维护；`venue_durations` 存这家店卖哪几种坐席时长，`restaurants.slot_interval_min` 存起始时间网格；`reservations.note/source` 记录备注与来源，`confirmed_at/confirmed_by` 记录餐厅是否已确认（与状态正交，改期会清空）；`dining_tables.active` 是软删除；`waitlist_requests` 是候补请求（不占位）。顾客的爽约标记按**本店**最近 20 次已完成预约计算，样例不足 3 次不判定——经理必须能用本店证据解释一个徽标，跨店历史不出现在任何经理接口里。细节见 `DESIGN.md`。
 
+`reservations` 有两处由数据库守住一致性的反规范化：`restaurant_id`（复制自餐桌，守卫触发器禁止不一致；让门店维度查询变成一次索引范围扫描）与 `duration_min`（STORED 生成列，触发器要求属于该店在售时长）。`created_at` 记录下单时刻。所有时间戳都是 `YYYY-MM-DDTHH:MM` 的 UTC 文本，并由 `CHECK ... GLOB` 固定格式——时间规则的比较全靠它。
+
 ## 文件结构
 
 - `app.py`：WSGI HTTP/API、认证、角色权限、业务事务、时间轴/待办/洞察计算与演示数据。
@@ -60,11 +62,17 @@ python app.py --init --profile large
 ```sh
 python -m unittest discover -s tests -v
 python benchmark.py --sizes 1000 10000 100000 --output benchmark-results.csv
+
+# 大数据档上的真实请求路径基准（12 店 / 6 万预约）
+python app.py --init --profile large
+python bench_db.py --label run --db bench.db --rebuild --out docs/bench/run.json
 ```
 
 测试覆盖：预订与并发（8 线程抢同一桌只有 1 个成功）、容量、取消释放、营业时段外的预订被拒（接口 409 **与**直接 SQL 被触发器拒绝）、改期与 UPDATE 触发器、状态时间窗、桌台停用与未来预约冲突、候补不占位、角色与门店隔离、顾客只能看自己的预约、跨店历史不可见、确认与撤销（含「只在开席前」「只有本店经理」）、已确认/已取消折叠进 handled、营业时段增删改与三种拒绝（重叠、重名、把已有预订甩到营业时间外）、订位网格与可售时长真正传到顾客端、洞察区间可配且按天补零、爽约率分母只算已完成、盘点口径自洽（趋势合计 = 人数段合计）、HTTP 会话与 CSRF 头、静态资源与「无外链」约束。
 
 评测对比最近 20 次已完成预约的实时计算（无索引/有索引）和预计算缓存。记录 100 次读取的中位数、P95 和 SQLite 查询计划，并逐次断言计算结果一致。数据固定随机种子 42、100 位顾客。评测是单机合成读负载，不包含 HTTP、写入成本或生产流量。
+
+数据库优化的前后对照（含被否决的候选与噪声说明）见 [`docs/db-optimization-report.md`](docs/db-optimization-report.md)：在 6 万条预约上，台账首页 396 → 38 ms、深翻页 1780 → 34 ms，写路径 12.0 ms 不变。
 
 ## API
 
