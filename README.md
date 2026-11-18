@@ -47,7 +47,7 @@ python app.py --init --profile large
 
 - `app.py`：WSGI HTTP/API、认证、角色权限、业务事务、时间轴/待办/洞察计算与演示数据。
 - `schema.sql`：关系模式、约束、索引、容量与重叠触发器（含 UPDATE）、**营业时段触发器**（按餐厅时区换算本地星期与分钟）、营业时段/坐席时长与候补表。
-- `static/`：`index.html` 外壳 + `core.js`（请求/路由/反馈/覆盖层）+ `manager.js` + `customer.js` + `base.css`/`manager.css`/`customer.css`，无外部资源。
+- `static/`：`index.html` 外壳 + `core.js`（请求/路由/反馈/覆盖层/英文日期时间选择器）+ `manager.js` + `customer.js` + `base.css`/`manager.css`/`customer.css`，无外部资源。
 - `tests/`：64 项测试，按角色拆成 `test_booking`、`test_permissions`、`test_manager`、`test_settings`、`test_customer`、`test_http`；`test_ui.py` 用 `tests/js/` 里的最小 DOM 把每个视图渲染一遍，检查坐标轴、饼图、时段列表，并断言「筛选/换时长时页面不得被清空重建」（未安装 Node 时自动跳过，应用本身不依赖 Node）。
 - `benchmark.py`：确定性模拟数据生成与查询效率评测；不修改应用数据库。
 - `seed_bulk.py`：`--profile large` 的确定性大数据生成器（固定种子 42，遵守全部触发器）。
@@ -87,7 +87,7 @@ python bench_db.py --label run --db bench.db --rebuild --out docs/bench/run.json
 ## 已知边界
 
 - 时区用固定 `utc_offset_min` 而不是 IANA 时区名（Windows 上标准库缺时区库），因此**不支持夏令时**；营业时段也不支持跨午夜，一次预约必须落在同一个本地日期内。
-- 设置页的时间输入是 `<input type="time">`，最晚 `23:59`；接口本身允许 `close_min=1440`，但界面表达不了「24:00」。
+- 设置页的时间选择器只列到 `23:59`；接口本身允许 `close_min=1440`，但界面表达不了「24:00」。日期与时间控件是站内英文选择器，不随浏览器界面语言变成中文。
 - 无公开注册、密码重置、登录限速；会话在内存，仅适合单进程演示。
 - 不发送短信或邮件：提醒以站内「待办」和 `.ics` 下载替代；候补通知不会真的发出去，只是状态变更。
 - 爽约判定是可解释规则，不是预测模型，不用于自动拒单。

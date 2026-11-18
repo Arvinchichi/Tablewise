@@ -270,6 +270,8 @@ async function inPlaceChecks(failures) {
       }
       if (check.route.startsWith('venue/')) {
         // D15: choosing a slot and a table must open a confirmation step, never book.
+        const venueDate = document.getElementById('venue-date');
+        if (!venueDate || venueDate.dataset.picker !== 'date') failures.push('venue: date field is not the English picker');
         const node = document.getElementById('view');
         const sittings = collect(node, (item) => item.tagName === 'BUTTON' && /^\d+ min$/.test((item.textContent || '').trim()));
         if (sittings.length < 2) failures.push('venue: no sitting-length chips (' + sittings.length + ' found)');
@@ -311,6 +313,10 @@ async function inPlaceChecks(failures) {
         if (ticks.length < 4) failures.push('insight: chart has ' + ticks.length + ' axis ticks, expected a labelled grid');
         const slices = collect(document.getElementById('view'), (node) => (node.className || '').includes('slice'));
         if (!slices.length) failures.push('insight: no pie slices for booking sources');
+        for (const id of ['insight-from', 'insight-to']) {
+          const field = document.getElementById(id);
+          if (!field || field.dataset.picker !== 'date') failures.push('insight: ' + id + ' is not the English picker');
+        }
         // Buttons inside <label> nominate the first button as the labelled control;
         // browsers can then mirror hover onto it (e.g. 7 days stays lit).
         const presets = collect(document.getElementById('view'), (node) => node.tagName === 'BUTTON' && (node.className || '').includes('preset'));
@@ -332,11 +338,15 @@ async function inPlaceChecks(failures) {
         if (!removes.length) failures.push('settings: service periods cannot be removed');
       }
       if (check.route === 'mine') {
-        if (!document.getElementById('mine-date')) failures.push('mine: no date filter');
+        const dateField = document.getElementById('mine-date');
+        if (!dateField) failures.push('mine: no date filter');
+        else if (dateField.dataset.picker !== 'date') failures.push('mine: date field is not the English picker');
         if (!document.getElementById('mine-search')) failures.push('mine: no restaurant search');
       }
       if (check.route === 'bookings') {
-        if (!document.getElementById('filter-date')) failures.push('bookings: no date filter');
+        const dateField = document.getElementById('filter-date');
+        if (!dateField) failures.push('bookings: no date filter');
+        else if (dateField.dataset.picker !== 'date') failures.push('bookings: date field is not the English picker');
         const guestFlags = collect(document.getElementById('view'), (node) => (node.className || '').includes('guest-badges'));
         if (!guestFlags.length) failures.push('bookings: guest history badges are not grouped for wrapping');
         // Opening a booking is the path every outcome goes through; render it for real.

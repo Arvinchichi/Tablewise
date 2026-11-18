@@ -113,6 +113,47 @@ input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--da
 .btn-small { min-height: 32px; padding: 4px 10px; font-size: 13px; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
+/* ------------------------------------------------------- date/time picker */
+
+.picker {
+  position: fixed; z-index: 50; width: 280px; padding: 10px;
+  border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--card); box-shadow: var(--shadow); font-size: 13px;
+}
+.picker-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.picker-title { font-family: var(--serif); font-size: 16px; font-weight: normal; }
+.picker-nav {
+  width: 32px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--card); color: var(--ink); font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
+}
+.picker-nav:hover { background: var(--accent-soft); }
+.picker-weekdays, .picker-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.picker-weekdays { margin: 4px 0; }
+.picker-weekdays span { padding: 2px 0; text-align: center; font-size: 11px; color: var(--muted); }
+.picker-grid { gap: 2px; }
+.picker-day {
+  min-height: 32px; padding: 0; border: 0; border-radius: 7px; background: transparent;
+  color: var(--ink); font: inherit; font-size: 13px; cursor: pointer;
+}
+.picker-day:hover { background: var(--accent-soft); }
+.picker-day.is-empty { visibility: hidden; }
+.picker-day.is-today { box-shadow: inset 0 0 0 1px var(--line); }
+.picker-day.is-selected { background: var(--accent); color: #fff; }
+.picker-day:disabled { color: #c2c9bd; background: transparent; cursor: not-allowed; }
+.picker-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line-soft);
+}
+.time-picker { width: 250px; }
+.time-picker .picker-title { display: block; margin-bottom: 8px; }
+.time-row { display: flex; gap: 10px; }
+.time-col {
+  flex: 1; display: flex; flex-direction: column; gap: 4px;
+  font-size: 11px; letter-spacing: .4px; text-transform: uppercase; color: var(--muted);
+}
+.time-col select { min-height: 36px; padding: 6px 8px; }
+.picker-input { cursor: pointer; }
+
 /* ---------------------------------------------------------------- layout */
 
 .panel {

@@ -185,11 +185,249 @@
     return date.getFullYear() + '-' + two(date.getMonth() + 1) + '-' + two(date.getDate());
   }
 
+  /* ------------------------------------------------------- date/time pickers */
+  /* Native date/time widgets follow the browser UI language, not the page
+     language, so a Chinese Windows install turns every filter Chinese. These
+     English popovers replace the native picker while keeping the same input
+     value contract (`YYYY-MM-DD` / `HH:MM` + a bubbling change event). */
+
+  const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December'];
+  const WEEKDAY_SHORT = ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'];
+  let activePicker = null;
+
+  function parseDay(value) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value || '');
+    if (!match) return null;
+    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    const date = new Date(year, month - 1, day, 12);
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+    return date;
+  }
+
+  function closePicker() {
+    if (!activePicker) return;
+    const picker = activePicker;
+    activePicker = null;
+    picker.node.remove();
+    picker.input.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', picker.onOutside, true);
+    document.removeEventListener('keydown', picker.onKey, true);
+    window.removeEventListener('scroll', picker.onScroll, true);
+    window.removeEventListener('resize', picker.onScroll, true);
+  }
+
+  function placePicker(input, node) {
+    const rect = input.getBoundingClientRect();
+    const width = node.offsetWidth || 280;
+    const height = node.offsetHeight || 320;
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    let top = rect.bottom + 6;
+    if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 6);
+    node.style.left = left + 'px';
+    node.style.top = top + 'px';
+  }
+
+  function mountPicker(input, node) {
+    closePicker();
+    document.body.append(node);
+    input.setAttribute('aria-expanded', 'true');
+    placePicker(input, node);
+    const onOutside = (event) => {
+      if (!node.contains(event.target) && event.target !== input) closePicker();
+    };
+    const onKey = (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); closePicker(); }
+    };
+    const onScroll = () => closePicker();
+    activePicker = {input, node, onOutside, onKey, onScroll};
+    setTimeout(() => {
+      if (!activePicker || activePicker.node !== node) return;
+      document.addEventListener('pointerdown', onOutside, true);
+      document.addEventListener('keydown', onKey, true);
+      window.addEventListener('scroll', onScroll, true);
+      window.addEventListener('resize', onScroll, true);
+    }, 0);
+  }
+
+  function emitChange(input) {
+    input.dispatchEvent(new Event('change', {bubbles: true}));
+  }
+
+  function openDatePicker(input) {
+    if (activePicker && activePicker.input === input) { closePicker(); return; }
+    closePicker();
+    const node = el('div', null, 'picker date-picker', {role: 'dialog', 'aria-label': 'Choose date'});
+    const head = el('div', null, 'picker-head');
+    const title = el('strong', null, 'picker-title');
+    const previous = button('‹', 'picker-nav', () => {
+      view = new Date(view.getFullYear(), view.getMonth() - 1, 1, 12);
+      paint();
+    });
+    previous.setAttribute('aria-label', 'Previous month');
+    const next = button('›', 'picker-nav', () => {
+      view = new Date(view.getFullYear(), view.getMonth() + 1, 1, 12);
+      paint();
+    });
+    next.setAttribute('aria-label', 'Next month');
+    head.append(previous, title, next);
+    const weekdays = el('div', null, 'picker-weekdays');
+    WEEKDAY_SHORT.forEach((label) => weekdays.append(el('span', label)));
+    const grid = el('div', null, 'picker-grid', {role: 'grid'});
+    const actions = el('div', null, 'picker-actions');
+    const today = button('Today', 'btn btn-small btn-quiet', () => setDay(new Date()));
+    const clearAction = button('Clear', 'btn btn-small btn-quiet', () => {
+      input.value = '';
+      input.removeAttribute('title');
+      input.title = 'Choose a date';
+      emitChange(input);
+      closePicker();
+    });
+    actions.append(today, clearAction);
+    node.append(head, weekdays, grid, actions);
+
+    let selected = parseDay(input.value);
+    let view = selected || new Date();
+    view = new Date(view.getFullYear(), view.getMonth(), 1, 12);
+
+    function setDay(date) {
+      const iso = isoLocal(date);
+      if ((input.min && iso < input.min) || (input.max && iso > input.max)) return;
+      input.value = iso;
+      input.title = 'Choose a date';
+      emitChange(input);
+      closePicker();
+    }
+
+    function paint() {
+      title.textContent = MONTH_NAMES[view.getMonth()] + ' ' + view.getFullYear();
+      clear(grid);
+      const lead = (new Date(view.getFullYear(), view.getMonth(), 1, 12).getDay() + 6) % 7;
+      for (let blank = 0; blank < lead; blank++) grid.append(el('span', '', 'picker-day is-empty'));
+      const total = new Date(view.getFullYear(), view.getMonth() + 1, 0, 12).getDate();
+      const todayDate = new Date();
+      for (let day = 1; day <= total; day++) {
+        const date = new Date(view.getFullYear(), view.getMonth(), day, 12);
+        const iso = isoLocal(date);
+        const classes = ['picker-day'];
+        if (selected && sameDay(date, selected)) classes.push('is-selected');
+        if (sameDay(date, todayDate)) classes.push('is-today');
+        const cell = button(String(day), classes.join(' '), () => setDay(date));
+        if ((input.min && iso < input.min) || (input.max && iso > input.max)) cell.disabled = true;
+        grid.append(cell);
+      }
+    }
+
+    paint();
+    mountPicker(input, node);
+    const focusDay = grid.querySelector('.is-selected') || grid.querySelector('.is-today') || grid.querySelector('.picker-day:not(.is-empty)');
+    if (focusDay) focusDay.focus({preventScroll: true});
+  }
+
+  function parseTime(value) {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(value || '');
+    if (!match) return {hour: '18', minute: '00'};
+    const hour = Number(match[1]), minute = Number(match[2]);
+    if (hour > 23 || minute > 59) return {hour: '18', minute: '00'};
+    return {hour: two(hour), minute: match[2]};
+  }
+
+  function openTimePicker(input) {
+    if (activePicker && activePicker.input === input) { closePicker(); return; }
+    closePicker();
+    const node = el('div', null, 'picker time-picker', {role: 'dialog', 'aria-label': 'Choose time'});
+    node.append(el('strong', 'Choose time', 'picker-title'));
+    const parsed = parseTime(input.value);
+    const row = el('div', null, 'time-row');
+    const hourSelect = timeSelect('Hour', 23, parsed.hour);
+    const minuteSelect = timeSelect('Minute', 59, parsed.minute);
+    row.append(hourSelect.label, minuteSelect.label);
+    const actions = el('div', null, 'picker-actions');
+    const now = button('Now', 'btn btn-small btn-quiet', () => {
+      const current = new Date();
+      hourSelect.select.value = two(current.getHours());
+      minuteSelect.select.value = two(current.getMinutes());
+    });
+    const clearAction = button('Clear', 'btn btn-small btn-quiet', () => {
+      input.value = '';
+      input.removeAttribute('title');
+      input.title = 'Choose a time';
+      emitChange(input);
+      closePicker();
+    });
+    const done = button('Done', 'btn btn-small btn-primary', () => {
+      input.value = hourSelect.select.value + ':' + minuteSelect.select.value;
+      input.title = 'Choose a time';
+      emitChange(input);
+      closePicker();
+    });
+    const left = el('div', null, 'actions');
+    left.append(now, clearAction);
+    actions.append(left, done);
+    node.append(row, actions);
+    mountPicker(input, node);
+    hourSelect.select.focus({preventScroll: true});
+  }
+
+  function timeSelect(labelText, max, value) {
+    const label = el('label', null, 'time-col');
+    const select = el('select', null, 'picker-select', {'aria-label': labelText});
+    for (let number = 0; number <= max; number++) {
+      const option = el('option', two(number));
+      option.value = two(number);
+      select.append(option);
+    }
+    select.value = value;
+    label.append(el('span', labelText), select);
+    return {label, select};
+  }
+
+  function attachDatePicker(input) {
+    if (input.dataset.picker === 'date') return;
+    input.dataset.picker = 'date';
+    input.type = 'text';
+    input.readOnly = true;
+    input.placeholder = 'YYYY-MM-DD';
+    input.autocomplete = 'off';
+    input.classList.add('picker-input');
+    input.setAttribute('aria-haspopup', 'dialog');
+    input.setAttribute('aria-expanded', 'false');
+    input.setAttribute('title', 'Choose a date');
+    input.addEventListener('click', () => openDatePicker(input));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        openDatePicker(input);
+      }
+    });
+  }
+
+  function attachTimePicker(input) {
+    if (input.dataset.picker === 'time') return;
+    input.dataset.picker = 'time';
+    input.type = 'text';
+    input.readOnly = true;
+    input.placeholder = 'HH:MM';
+    input.autocomplete = 'off';
+    input.classList.add('picker-input');
+    input.setAttribute('aria-haspopup', 'dialog');
+    input.setAttribute('aria-expanded', 'false');
+    input.setAttribute('title', 'Choose a time');
+    input.addEventListener('click', () => openTimePicker(input));
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        openTimePicker(input);
+      }
+    });
+  }
+
   /* ------------------------------------------------------------- overlay */
 
   let lastFocus = null;
 
   function closeLayer() {
+    closePicker();
     const layer = $('layer');
     layer.hidden = true;
     layer.onclick = null;
@@ -199,6 +437,7 @@
   }
 
   function openLayer(node, options) {
+    closePicker();
     const layer = $('layer');
     lastFocus = document.activeElement;
     clear(layer);
@@ -306,6 +545,7 @@
   let renderSeq = 0;
 
   async function render(options) {
+    closePicker();
     const soft = !!(options && options.soft);
     const user = state.user;
     if (!user) return renderLogin();
@@ -396,6 +636,7 @@
   window.TW = {
     api, el, button, badge, clear, swap, append, field, notify, fieldError, errorsOf,
     skeleton, emptyState, busyLater, clock, dayLabel, stamp, delay, asDate, isoLocal, sameDay,
+    attachDatePicker, attachTimePicker, closePicker,
     drawer, closeLayer, confirmDialog, go, render, refresh, boot, state, views, navs, $
   };
 })();

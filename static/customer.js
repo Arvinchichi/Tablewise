@@ -263,7 +263,8 @@
     dateBlock.classList.add('span-6');
     grid.append(dateBlock);
 
-    const dateInput = TW.el('input', null, null, { id: 'find-date', type: 'date', value: find.date });
+    const dateInput = TW.el('input', null, null, { id: 'find-date', type: 'text', value: find.date });
+    TW.attachDatePicker(dateInput);
     dateInput.addEventListener('change', () => {
       if (!dateInput.value) { dateInput.value = find.date; return; }
       find.date = dateInput.value;
@@ -652,7 +653,8 @@
         state.party = value;
         refreshDetail();
       })));
-      const dateInput = TW.el('input', null, null, { id: 'venue-date', type: 'date', value: state.date });
+      const dateInput = TW.el('input', null, null, { id: 'venue-date', type: 'text', value: state.date });
+      TW.attachDatePicker(dateInput);
       dateInput.addEventListener('change', () => {
         if (!dateInput.value) { dateInput.value = state.date; return; }
         state.date = dateInput.value;
@@ -978,7 +980,8 @@
 
     const filters = TW.el('form', null, 'filters booking-filters');
     filters.setAttribute('aria-label', 'Filter your bookings');
-    const dateInput = TW.el('input', null, null, { id: 'mine-date', type: 'date' });
+    const dateInput = TW.el('input', null, null, { id: 'mine-date', type: 'text' });
+    TW.attachDatePicker(dateInput);
     const searchInput = TW.el('input', null, null, {
       id: 'mine-search', type: 'search', placeholder: 'Restaurant, cuisine or area', autocomplete: 'off'
     });
@@ -1202,8 +1205,9 @@
       const duration = Math.round((TW.asDate(booking.end_at) - TW.asDate(booking.start_at)) / 60000);
       const body = TW.el('div', null, 'stack');
       const dateInput = TW.el('input', null, null, {
-        id: 'reschedule-date', type: 'date', value: TW.isoLocal(TW.asDate(booking.start_at))
+        id: 'reschedule-date', type: 'text', value: TW.isoLocal(TW.asDate(booking.start_at))
       });
+      TW.attachDatePicker(dateInput);
       const partyInput = TW.el('input', null, null, {
         id: 'reschedule-party', type: 'number', min: '1', max: '20', value: String(booking.party_size)
       });

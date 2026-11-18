@@ -399,7 +399,8 @@
       filters.append(TW.field(label, select));
     }
     addSelect('scope', 'Show', [['all', 'All bookings'], ['upcoming', 'Upcoming'], ['past', 'Past']]);
-    const dateInput = el('input', null, null, { id: 'filter-date', type: 'date', value: state.ledgerDate });
+    const dateInput = el('input', null, null, { id: 'filter-date', type: 'text', value: state.ledgerDate });
+    TW.attachDatePicker(dateInput);
     dateInput.addEventListener('change', () => {
       state.ledgerDate = dateInput.value;
       /* A picked day is a whole-day view; an Upcoming/Past slice on top of it
@@ -693,8 +694,10 @@
     const quick = el('div', null, 'field');
     quick.append(el('span', 'Quick range', 'field-label', { id: 'insight-quick-label' }), presets);
     controls.append(quick);
-    const from = el('input', null, null, { type: 'date', id: 'insight-from', value: data.from, max: data.to });
-    const to = el('input', null, null, { type: 'date', id: 'insight-to', value: data.to, max: data.to });
+    const from = el('input', null, null, { type: 'text', id: 'insight-from', value: data.from, max: data.to });
+    const to = el('input', null, null, { type: 'text', id: 'insight-to', value: data.to, max: data.to });
+    TW.attachDatePicker(from);
+    TW.attachDatePicker(to);
     controls.append(TW.field('From', from), TW.field('To', to));
     const apply = el('button', 'Apply dates', 'btn btn-primary');
     apply.type = 'submit';
@@ -990,9 +993,11 @@
 
   function editPeriod(dash, period, weekday) {
     const form = el('form', null, 'stack');
-    const label = el('input', null, null, { id: 'period-label', maxlength: '24', value: period ? period.label : '', required: 'required' });
-    const open = el('input', null, null, { id: 'period-open', type: 'time', value: period ? twMinutes(period.open_min) : '18:00', required: 'required' });
-    const close = el('input', null, null, { id: 'period-close', type: 'time', value: period ? twMinutes(period.close_min) : '22:00', required: 'required' });
+    const label = el('input', null, null, { id: 'period-label', maxlength: '24', value: period ? period.label : '' });
+    const open = el('input', null, null, { id: 'period-open', type: 'text', value: period ? twMinutes(period.open_min) : '18:00' });
+    const close = el('input', null, null, { id: 'period-close', type: 'text', value: period ? twMinutes(period.close_min) : '22:00' });
+    TW.attachTimePicker(open);
+    TW.attachTimePicker(close);
     form.append(TW.field('Name', label, 'For example Lunch or Dinner.'),
       TW.field('Opens', open), TW.field('Closes', close));
     const submit = el('button', period ? 'Save hours' : 'Add hours', 'btn btn-primary');
