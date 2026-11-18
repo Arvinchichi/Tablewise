@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import seed_bulk
 import sqlite3
 from http.cookies import SimpleCookie
 from wsgiref.simple_server import make_server, WSGIServer
@@ -272,6 +273,26 @@ def init_db():
         db.commit()
     finally:
         db.close()
+
+
+def init_large(venues=12, customers=500, days=730, bookings=60000):
+    """Create a fresh database with the large synthetic profile (see seed_bulk.py).
+
+    Kept beside `init_db()` instead of behind a flag so the demo path that the
+    test suite drives stays byte-for-byte what it always was.
+    """
+    db = connect()
+    try:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.executescript((ROOT / 'schema.sql').read_text())
+        db.execute('BEGIN IMMEDIATE')
+        counts = seed_bulk.seed_large(db, password=password, to_utc=to_utc, refresh_risk=refresh_risk,
+                                      now_utc=now(), venues=venues, customers=customers,
+                                      days=days, bookings=bookings)
+        db.commit()
+    finally:
+        db.close()
+    return counts
 
 
 class APIError(Exception):
@@ -1049,13 +1070,22 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--init', action='store_true')
+    parser.add_argument('--profile', choices=('demo', 'large'), default='demo')
+    parser.add_argument('--venues', type=int, default=12, help='large profile: number of restaurants')
+    parser.add_argument('--customers', type=int, default=500, help='large profile: number of customers')
+    parser.add_argument('--days', type=int, default=730, help='large profile: days of history')
+    parser.add_argument('--bookings', type=int, default=60000, help='large profile: target reservation count')
     parser.add_argument('--port', type=int, default=8000)
     args = parser.parse_args()
     if args.init:
         if Path(DB).exists():
             raise SystemExit('Database exists; move it before reinitializing.')
-        init_db()
-        print('Demo database initialized.')
+        if args.profile == 'demo':
+            init_db()
+            print('Demo database initialized.')
+        else:
+            counts = init_large(args.venues, args.customers, args.days, args.bookings)
+            print('Large profile initialized: ' + ', '.join(f'{name}={value}' for name, value in counts.items()))
     else:
         if not Path(DB).exists():
             raise SystemExit('Run python app.py --init first.')
