@@ -14,7 +14,7 @@ from socketserver import ThreadingMixIn
 
 ROOT = Path(__file__).parent
 DB = os.environ.get('DATABASE_PATH', str(ROOT / 'restaurant.db'))
-SCHEMA_VERSION = 7  # v7 derives the sitting length and refuses sittings the venue does not sell.
+SCHEMA_VERSION = 8  # v8 records when the guest booked (lead time, channel conversion, retries).
 SESSIONS = {}  # Single-process demo sessions; restart requires login again.
 DURATIONS = (60, 90, 120)  # the sittings a venue may sell
 GRIDS = (15, 30, 45, 60, 90, 120)  # allowed spacing of offered start times

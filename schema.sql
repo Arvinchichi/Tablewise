@@ -40,6 +40,10 @@ CREATE TABLE reservations(
   status TEXT NOT NULL DEFAULT 'booked' CHECK(status IN ('booked','cancelled','attended','no_show')),
   note TEXT,
   source TEXT NOT NULL DEFAULT 'online' CHECK(source IN ('online','phone','walk_in')),
+  -- When the guest booked (UTC, same format as the other timestamps). Lead-time
+  -- analysis, channel conversion and duplicate-booking investigations all need it,
+  -- and it cannot be reconstructed once the row exists.
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M','now')),
   -- The manager called the guest and the time is settled. Cleared when the time moves.
   confirmed_at TEXT,
   confirmed_by INTEGER REFERENCES users(id),
@@ -108,4 +112,4 @@ WHEN NOT EXISTS (
     AND p.close_min>=CAST(strftime('%H',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)*60+CAST(strftime('%M',NEW.end_at,(s.utc_offset_min||' minutes')) AS INTEGER)
 )
 BEGIN SELECT RAISE(ABORT,'Outside service hours'); END;
-PRAGMA user_version=7;
+PRAGMA user_version=8;
