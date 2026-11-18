@@ -964,7 +964,7 @@
     let records;
     try {
       const results = await Promise.all([
-        TW.api('reservations').catch((error) => ({ error: error })),
+        TW.api('reservations?limit=500').catch((error) => ({ error: error })),
         TW.api('me/records').catch((error) => ({ error: error }))
       ]);
       if (results[0].error) throw results[0].error;
@@ -976,29 +976,128 @@
       return;
     }
 
-    const bookings = payload.reservations || [];
+    const filters = TW.el('form', null, 'filters booking-filters');
+    filters.setAttribute('aria-label', 'Filter your bookings');
+    const dateInput = TW.el('input', null, null, { id: 'mine-date', type: 'date' });
+    const searchInput = TW.el('input', null, null, {
+      id: 'mine-search', type: 'search', placeholder: 'Restaurant, cuisine or area', autocomplete: 'off'
+    });
+    const searchField = TW.field('Restaurant', searchInput);
+    searchField.classList.add('field-search');
+    const clear = TW.button('Clear filters', 'btn btn-quiet');
+    clear.hidden = true;
+    filters.append(TW.field('Date', dateInput), searchField, clear);
+    filters.addEventListener('submit', (event) => event.preventDefault());
+
+    const summary = TW.el('p', null, 'result-count muted', { role: 'status' });
+    summary.hidden = true;
+    const groupsHost = TW.el('div', null, 'booking-groups');
+    view.append(filters, summary, groupsHost, recordPanel(records));
+
     /* A sitting stays under "Upcoming" until it ends, so a table in progress is
        still visible; changes are closed on it once the start time has passed. */
     const stillLive = (booking) => booking.status === 'booked' && TW.asDate(booking.end_at).getTime() > Date.now();
     const hasStarted = (booking) => TW.asDate(booking.start_at).getTime() <= Date.now();
-    const upcoming = bookings.filter(stillLive).sort((a, b) => (a.start_at < b.start_at ? -1 : 1));
-    const past = bookings.filter((booking) => !stillLive(booking)).sort((a, b) => (a.start_at > b.start_at ? -1 : 1));
+    let token = 0;
 
-    view.append(bookingSection('Upcoming', upcoming, true));
-    view.append(bookingSection('Past', past, false));
-    view.append(recordPanel(records));
+    function filterActive() {
+      return Boolean(dateInput.value || searchInput.value.trim());
+    }
+
+    function countLabel(count) {
+      return count + (count === 1 ? ' booking' : ' bookings');
+    }
+
+    function clearFilters() {
+      dateInput.value = '';
+      searchInput.value = '';
+      clear.hidden = true;
+      summary.hidden = true;
+      refreshBookings();
+    }
+    clear.addEventListener('click', clearFilters);
+
+    function paintBookings(bookings, total) {
+      TW.clear(groupsHost);
+      const active = filterActive();
+      clear.hidden = !active;
+      summary.hidden = !active;
+      if (active) {
+        summary.textContent = total + (total === 1 ? ' booking matches' : ' bookings match')
+          + (bookings.length < total ? ' · showing ' + bookings.length : '');
+        if (!bookings.length) {
+          groupsHost.append(TW.emptyState('No bookings match', 'Try another date or search term.',
+            TW.button('Clear filters', 'btn btn-quiet', clearFilters)));
+          return;
+        }
+        if (dateInput.value) {
+          const ordered = bookings.slice().sort((a, b) => (a.start_at < b.start_at ? -1 : 1));
+          groupsHost.append(matchesSection(ordered));
+          return;
+        }
+      }
+      const upcoming = bookings.filter(stillLive).sort((a, b) => (a.start_at < b.start_at ? -1 : 1));
+      const past = bookings.filter((booking) => !stillLive(booking)).sort((a, b) => (a.start_at > b.start_at ? -1 : 1));
+      groupsHost.append(bookingSection('Upcoming', upcoming, true));
+      groupsHost.append(bookingSection('Past', past, false));
+    }
+
+    async function refreshBookings() {
+      const mine = ++token;
+      const finish = TW.busyLater(groupsHost);
+      const params = [];
+      if (dateInput.value) params.push('date=' + encodeURIComponent(dateInput.value));
+      const term = searchInput.value.trim();
+      if (term) params.push('q=' + encodeURIComponent(term));
+      params.push('limit=500');
+      let data;
+      try {
+        data = await TW.api('reservations?' + params.join('&'));
+      } catch (error) {
+        finish();
+        if (mine === token) TW.notify(error.message || 'Could not load your bookings', 'error');
+        return;
+      }
+      finish();
+      if (mine !== token) return;
+      paintBookings(data.reservations || [], data.total || 0);
+    }
+
+    let debounce = null;
+    searchInput.addEventListener('input', () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(refreshBookings, 250);
+    });
+    dateInput.addEventListener('change', refreshBookings);
+
+    paintBookings(payload.reservations || [], payload.total || 0);
+
+    function matchesSection(items) {
+      const panel = TW.el('section', null, 'panel bookings-panel');
+      const headRow = TW.el('div', null, 'section-head');
+      headRow.append(TW.el('h2', 'Bookings · ' + dateLabel(dateInput.value)));
+      headRow.append(TW.el('span', countLabel(items.length), 'muted'));
+      panel.append(headRow);
+      const list = TW.el('div', null, 'booking-list');
+      items.forEach((booking) => list.append(bookingCard(booking, stillLive(booking))));
+      panel.append(list);
+      return panel;
+    }
 
     function bookingSection(title, items, future) {
       const panel = TW.el('section', null, 'panel bookings-panel');
       const headRow = TW.el('div', null, 'section-head');
       headRow.append(TW.el('h2', title));
-      headRow.append(TW.el('span', items.length + (items.length === 1 ? ' booking' : ' bookings'), 'muted'));
+      headRow.append(TW.el('span', countLabel(items.length), 'muted'));
       panel.append(headRow);
       if (!items.length) {
+        const active = filterActive();
         panel.append(future
-          ? TW.emptyState('No upcoming bookings', 'Pick a date and we will hold the table.',
-            TW.button('Find a table', 'btn btn-primary', () => TW.go('discover')))
-          : TW.emptyState('No past bookings yet', 'A booking appears here once its start time has passed.'));
+          ? TW.emptyState(active ? 'No upcoming matches' : 'No upcoming bookings',
+            active ? 'Try another restaurant search.' : 'Pick a date and we will hold the table.',
+            active ? null : TW.button('Find a table', 'btn btn-primary', () => TW.go('discover')))
+          : TW.emptyState(active ? 'No past matches' : 'No past bookings yet',
+            active ? 'No past booking matches this search.' : 'A booking appears here once its start time has passed.'));
         return panel;
       }
       const list = TW.el('div', null, 'booking-list');

@@ -48,7 +48,7 @@ python app.py --init --profile large
 - `app.py`：WSGI HTTP/API、认证、角色权限、业务事务、时间轴/待办/洞察计算与演示数据。
 - `schema.sql`：关系模式、约束、索引、容量与重叠触发器（含 UPDATE）、**营业时段触发器**（按餐厅时区换算本地星期与分钟）、营业时段/坐席时长与候补表。
 - `static/`：`index.html` 外壳 + `core.js`（请求/路由/反馈/覆盖层）+ `manager.js` + `customer.js` + `base.css`/`manager.css`/`customer.css`，无外部资源。
-- `tests/`：62 项测试，按角色拆成 `test_booking`、`test_permissions`、`test_manager`、`test_settings`、`test_customer`、`test_http`；`test_ui.py` 用 `tests/js/` 里的最小 DOM 把每个视图渲染一遍，检查坐标轴、饼图、时段列表，并断言「筛选/换时长时页面不得被清空重建」（未安装 Node 时自动跳过，应用本身不依赖 Node）。
+- `tests/`：64 项测试，按角色拆成 `test_booking`、`test_permissions`、`test_manager`、`test_settings`、`test_customer`、`test_http`；`test_ui.py` 用 `tests/js/` 里的最小 DOM 把每个视图渲染一遍，检查坐标轴、饼图、时段列表，并断言「筛选/换时长时页面不得被清空重建」（未安装 Node 时自动跳过，应用本身不依赖 Node）。
 - `benchmark.py`：确定性模拟数据生成与查询效率评测；不修改应用数据库。
 - `seed_bulk.py`：`--profile large` 的确定性大数据生成器（固定种子 42，遵守全部触发器）。
 - `bench_db.py`：走真实请求路径（`dispatch`）的性能评测，输出 JSON 供前后对比；`docs/bench/` 保留每次优化的实测结果。
@@ -77,6 +77,8 @@ python bench_db.py --label run --db bench.db --rebuild --out docs/bench/run.json
 ## API
 
 读接口：`GET /api/me`、`/api/restaurants?q=`、`/api/restaurants/{id}?date=&party_size=&duration=&slot_limit=&period=`、`/api/availability?restaurant_id=&start_at=&duration=&party_size=&nearby=`、`/api/availability/summary?date=&party_size=&duration=&period=`、`/api/reservations`、`/api/reservations/{id}`、`/api/dashboard`、`/api/timeline?date=`、`/api/actions`、`/api/insights?days=|from=&to=`、`/api/me/records`、`/api/waitlist`。
+
+`/api/reservations` 支持按餐厅本地日期 `date=YYYY-MM-DD` 过滤；顾客端可用 `q=` 搜索餐厅名称、菜系或区域，经理端另有 `scope/status/table_id` 与 `limit/offset`。
 
 写接口：`POST /api/login`、`/api/logout`、`/api/reservations`、`/api/status`、`/api/tables`、`/api/service-periods`、`/api/reservations/{id}/reschedule`、`/api/waitlist`、`/api/waitlist/{id}/notify`；`PATCH /api/tables/{id}`、`/api/reservations/{id}`（备注或 `confirmed`）、`/api/service-periods/{id}`、`/api/settings`（`slot_interval_min`、`durations`）；`DELETE /api/service-periods/{id}`。
 

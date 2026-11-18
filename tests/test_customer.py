@@ -2,6 +2,7 @@
 import datetime as dt
 import unittest
 
+import app
 from support import ApiCase, local_iso
 
 
@@ -59,6 +60,28 @@ class CustomerTests(ApiCase):
         rid = self.book(hour=12, duration=60)
         row = self.call('reservations/%d' % rid)['reservation']
         self.assertEqual(row['restaurant_id'], 1)
+
+    def test_my_bookings_filter_by_date_and_restaurant(self):
+        today = local_iso(12, 0, 0)[:10]
+        tomorrow = local_iso(12, 0, 1)[:10]
+        today_rows = self.call('reservations', {'date': today}, method='GET')
+        self.assertEqual(today_rows['total'], 1)
+        self.assertEqual(today_rows['reservations'][0]['restaurant'], 'Jade & Juniper')
+        tomorrow_rows = self.call('reservations', {'date': tomorrow}, method='GET')
+        self.assertEqual(tomorrow_rows['total'], 1)
+        self.assertTrue(all(app.to_local(row['start_at'], 480).date().isoformat() == tomorrow
+                            for row in tomorrow_rows['reservations']),
+                        'the date filter must use the venue clock')
+        jade = self.call('reservations', {'q': 'jade'}, method='GET')
+        self.assertEqual(jade['total'], 7)
+        self.assertEqual({row['restaurant'] for row in jade['reservations']}, {'Jade & Juniper'})
+        self.assertEqual(self.call('reservations', {'q': 'central'}, method='GET')['total'], 7,
+                         'search covers the area as well as the name')
+        self.assertEqual(self.call('reservations', {'q': 'ember'}, method='GET')['total'], 0,
+                         'another customer\u2019s booking must not leak into the search')
+        combo = self.call('reservations', {'date': tomorrow, 'q': 'jade'}, method='GET')
+        self.assertEqual(combo['total'], 1)
+        self.expect(400, self.call, 'reservations', {'date': 'not-a-date'}, method='GET')
 
     def test_diner_cannot_open_the_manager_workspace(self):
         for path in ('dashboard', 'actions', 'timeline', 'waitlist'):

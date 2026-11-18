@@ -4,7 +4,7 @@
   'use strict';
 
   const { el, button, badge, clear, append } = TW;
-  const state = { date: null, limit: 200, scope: 'all', status: '', table: '', insight: { mode: 'days', days: 30, from: '', to: '' } };
+  const state = { date: null, ledgerDate: '', limit: 200, scope: 'all', status: '', table: '', insight: { mode: 'days', days: 30, from: '', to: '' } };
   const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
   TW.navs.manager = [
@@ -385,22 +385,35 @@
     const filters = el('form', null, 'filters');
     filters.setAttribute('aria-label', 'Filter bookings');
     const selects = {};
-    [['scope', 'Show', [['all', 'All bookings'], ['upcoming', 'Upcoming'], ['past', 'Past']]],
-     ['status', 'Status', [['', 'All statuses'], ['booked', 'Booked'], ['attended', 'Attended'], ['no_show', 'No-show'], ['cancelled', 'Cancelled']]],
-     ['table', 'Table', [['', 'All tables']].concat(dash.tables.map((t) => [String(t.id), t.label + ' · ' + t.capacity]))]]
-      .forEach(([key, label, options]) => {
-        const select = el('select', null, null, { id: 'filter-' + key });
-        options.forEach(([value, text]) => {
-          const option = el('option', text);
-          option.value = value;
-          select.append(option);
-        });
-        select.value = state[key];
-        /* The control keeps its node and its focus; only the ledger below changes. */
-        select.addEventListener('change', () => { state[key] = select.value; state.limit = 200; paintResults(); });
-        selects[key] = select;
-        filters.append(TW.field(label, select));
+    function addSelect(key, label, options) {
+      const select = el('select', null, null, { id: 'filter-' + key });
+      options.forEach(([value, text]) => {
+        const option = el('option', text);
+        option.value = value;
+        select.append(option);
       });
+      select.value = state[key];
+      /* The control keeps its node and its focus; only the ledger below changes. */
+      select.addEventListener('change', () => { state[key] = select.value; state.limit = 200; paintResults(); });
+      selects[key] = select;
+      filters.append(TW.field(label, select));
+    }
+    addSelect('scope', 'Show', [['all', 'All bookings'], ['upcoming', 'Upcoming'], ['past', 'Past']]);
+    const dateInput = el('input', null, null, { id: 'filter-date', type: 'date', value: state.ledgerDate });
+    dateInput.addEventListener('change', () => {
+      state.ledgerDate = dateInput.value;
+      /* A picked day is a whole-day view; an Upcoming/Past slice on top of it
+         would silently hide part of that day. */
+      if (dateInput.value) {
+        state.scope = 'all';
+        selects.scope.value = 'all';
+      }
+      state.limit = 200;
+      paintResults();
+    });
+    filters.append(TW.field('Date', dateInput));
+    addSelect('status', 'Status', [['', 'All statuses'], ['booked', 'Booked'], ['attended', 'Attended'], ['no_show', 'No-show'], ['cancelled', 'Cancelled']]);
+    addSelect('table', 'Table', [['', 'All tables']].concat(dash.tables.map((t) => [String(t.id), t.label + ' · ' + t.capacity])));
     view.append(filters);
     filters.addEventListener('submit', (event) => event.preventDefault());
 
@@ -413,10 +426,12 @@
       state.scope = 'all';
       state.status = '';
       state.table = '';
+      state.ledgerDate = '';
       state.limit = 200;
       selects.scope.value = 'all';
       selects.status.value = '';
       selects.table.value = '';
+      dateInput.value = '';
       paintResults();
     }
 
@@ -426,7 +441,8 @@
       let data;
       try {
         data = await TW.api('reservations?scope=' + state.scope + '&status=' + state.status
-          + '&table_id=' + state.table + '&limit=' + state.limit);
+          + '&table_id=' + state.table + '&date=' + encodeURIComponent(state.ledgerDate)
+          + '&limit=' + state.limit);
       } catch (error) {
         finish();
         if (mine === token) fail(error);

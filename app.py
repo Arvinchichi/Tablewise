@@ -631,6 +631,15 @@ def dispatch(path, method, data, user, db):
         require(not manager or restaurant, 403, 'No restaurant assigned')
         clauses, args, order_args = [], [], []
         order = 'r.start_at DESC'
+        day_q = str(data.get('date') or '').strip()
+        if day_q:
+            try:
+                booking_day = dt.date.fromisoformat(day_q)
+            except ValueError:
+                raise APIError(400, 'Invalid date')
+            # The date is the venue's wall-clock day, not the server's UTC day.
+            clauses.append("date(r.start_at, (s.utc_offset_min || ' minutes'))=?")
+            args.append(booking_day.isoformat())
         if manager:
             scope = str(data.get('scope') or 'all')
             require(scope in ('all', 'upcoming', 'past'), 400, 'Invalid scope')
@@ -651,7 +660,7 @@ def dispatch(path, method, data, user, db):
             if status:
                 clauses.append('r.status=?')
                 args.append(status)
-            if scope == 'upcoming':
+            if scope == 'upcoming' or (day_q and scope == 'all'):
                 order = 'r.start_at ASC'
             elif scope == 'all':
                 # Upcoming first (soonest at the top), then history newest first.
@@ -660,8 +669,15 @@ def dispatch(path, method, data, user, db):
         else:
             clauses.append('r.user_id=?')
             args.append(uid)
+            search = str(data.get('q') or '').strip()[:80]
+            if search:
+                # Match the restaurant's name, cuisine or area; the customer's own
+                # bookings are already narrowed by user_id.
+                clauses.append("instr(lower(s.name || ' ' || s.cuisine || ' ' || s.location), ?) > 0")
+                args.append(search.lower())
         where = ' WHERE ' + ' AND '.join(clauses)
-        total = db.execute('SELECT COUNT(*) FROM reservations r JOIN dining_tables t ON t.id=r.table_id' + where, args).fetchone()[0]
+        total = db.execute('SELECT COUNT(*) FROM reservations r JOIN dining_tables t ON t.id=r.table_id '
+                           'JOIN restaurants s ON s.id=r.restaurant_id' + where, args).fetchone()[0]
         limit = max(1, min(int(data.get('limit') or 200), 500))
         offset = max(0, int(data.get('offset') or 0))
         rows = db.execute(RESERVATION_SELECT + where + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?', args + order_args + [limit, offset])

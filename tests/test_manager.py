@@ -70,6 +70,19 @@ class ManagerTests(ApiCase):
         self.assertTrue(all(r['label'] == 'T02' for r in self.call('reservations', {'table_id': 2}, self.manager, method='GET')['reservations']))
         self.expect(400, self.call, 'reservations', {'scope': 'bogus'}, self.manager, method='GET')
 
+    def test_ledger_can_filter_one_local_day(self):
+        today = local_iso(12, 0, 0)[:10]
+        tomorrow = local_iso(12, 0, 1)[:10]
+        today_rows = self.call('reservations', {'date': today}, self.manager, method='GET')
+        self.assertEqual(today_rows['total'], 2)
+        self.assertEqual({row['status'] for row in today_rows['reservations']}, {'booked', 'cancelled'})
+        tomorrow_rows = self.call('reservations', {'date': tomorrow}, self.manager, method='GET')
+        self.assertEqual(tomorrow_rows['total'], 1)
+        self.assertTrue(all(app.to_local(row['start_at'], 480).date().isoformat() == tomorrow
+                            for row in tomorrow_rows['reservations']),
+                        'the date filter must use the venue clock')
+        self.expect(400, self.call, 'reservations', {'date': 'not-a-date'}, self.manager, method='GET')
+
     def test_timeline_places_bookings_on_tables_and_flags_tight_turnarounds(self):
         day = local_iso(12, 0, 3)
         first = self.insert('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size) '

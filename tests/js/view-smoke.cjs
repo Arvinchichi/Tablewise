@@ -331,7 +331,12 @@ async function inPlaceChecks(failures) {
         const removes = collect(document.getElementById('view'), (node) => node.tagName === 'BUTTON' && (node.textContent || '').trim() === 'Remove');
         if (!removes.length) failures.push('settings: service periods cannot be removed');
       }
+      if (check.route === 'mine') {
+        if (!document.getElementById('mine-date')) failures.push('mine: no date filter');
+        if (!document.getElementById('mine-search')) failures.push('mine: no restaurant search');
+      }
       if (check.route === 'bookings') {
+        if (!document.getElementById('filter-date')) failures.push('bookings: no date filter');
         const guestFlags = collect(document.getElementById('view'), (node) => (node.className || '').includes('guest-badges'));
         if (!guestFlags.length) failures.push('bookings: guest history badges are not grouped for wrapping');
         // Opening a booking is the path every outcome goes through; render it for real.
