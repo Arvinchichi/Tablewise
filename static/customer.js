@@ -759,22 +759,31 @@
         const last = lastSitting();
         hint.textContent = last ? (state.date === todayIso() ? 'Last sitting today: ' : 'Last sitting: ') + last : '';
         hint.hidden = !hint.textContent;
+        const open = openSlots();
+        const list = mealGroups();
 
-        if (!openSlots().length) {
+        /* Nothing left to show: either the venue is closed, or every sitting is
+           already behind us, so a timetable would only be a wall of past times. */
+        if (!list.some((group) => group.live.length)) {
           shown = null;
           TW.clear(strip);
           empty.hidden = false;
           empty.textContent = state.slots.length
-            ? 'No tables left on ' + dateLabel(state.date) + ' for ' + guests(state.party) + '.'
-            : (dayHasService() ? 'No times left on ' + dateLabel(state.date) + '.' : 'No service on this date.');
+            ? 'No times left on ' + dateLabel(state.date) + '.'
+            : 'No service on this date.';
           paintActions();
           TW.clear(results).append(noSlotPanel());
           return;
         }
-        const list = mealGroups();
         empty.hidden = true;
         empty.textContent = '';
-        if (list.some((group) => group.live.some((slot) => slot.status === 'full'))) {
+        if (!open.length) {
+          /* A full day still shows its times, so "sold out" reads differently from
+             "we are not open" - and the panel below carries the waiting list. */
+          const legend = 'Fully booked — pick a time for the nearest alternatives.';
+          hint.textContent = hint.textContent ? hint.textContent + ' · ' + legend : legend;
+          hint.hidden = false;
+        } else if (list.some((group) => group.live.some((slot) => slot.status === 'full'))) {
           const legend = 'Dashed times are fully booked — pick one for nearby times.';
           hint.textContent = hint.textContent ? hint.textContent + ' · ' + legend : legend;
           hint.hidden = false;
@@ -823,17 +832,22 @@
           const picked = flat[index] && flat[index].start_at === state.selected && flat[index].status !== 'full';
           chip.setAttribute('aria-pressed', picked ? 'true' : 'false');
         });
+        /* The old table answer belonged to the old inputs; a sold-out day swaps it
+           for the waiting-list panel. */
+        if (open.length) TW.clear(results);
+        else TW.clear(results).append(noSlotPanel());
         paintActions();
       }
 
-      /* The first service period of that date; used for the waiting-list window
-         when the whole day is gone. */
-      function periodForDate() {
+      /* The whole service window of that date, for the waiting-list request: a day
+         can have more than one sitting, and a full day needs all of them. */
+      function dayWindow() {
         const weekday = weekdayOf(state.date);
-        const matching = state.periods
+        const periods = state.periods
           .filter((period) => Number(period.weekday) === weekday)
           .sort((a, b) => a.open_min - b.open_min);
-        return matching.length ? matching[0] : null;
+        if (!periods.length) return null;
+        return { open: periods[0].open_min, close: periods[periods.length - 1].close_min };
       }
 
       function noSlotPanel() {
@@ -855,7 +869,11 @@
         panel.append(TW.el('h3', 'Try another date'));
         const dates = TW.el('div', null, 'chip-group', { role: 'group', 'aria-label': 'Try another date' });
         [1, 2, 3].forEach((shift) => {
-          const day = TW.isoLocal(dateAt(shift));
+          /* Relative to the date on screen, not to today: looking at Friday must
+             offer Saturday, not the "Tomorrow" button that brought you here. */
+          const base = new Date(state.date + 'T12:00:00');
+          base.setDate(base.getDate() + shift);
+          const day = TW.isoLocal(base);
           dates.append(TW.button(dateLabel(day), 'chip', () => {
             state.date = day;
             refreshDetail();
@@ -863,10 +881,10 @@
         });
         panel.append(dates);
         if (!serves || over) return panel;
-        const period = periodForDate();
-        if (!period) return panel;
-        panel.append(waitlistBlock(state.date, period.open_min, period.close_min,
-          'We will let you know if a table frees up for ' + period.label.toLowerCase() + ' (' + clockOf(period.open_min) + '–' + clockOf(period.close_min) + ') on ' + dateLabel(state.date) + '.'));
+        const window = dayWindow();
+        if (!window) return panel;
+        panel.append(waitlistBlock(state.date, window.open, window.close,
+          'We will let you know if a table frees up between ' + clockOf(window.open) + ' and ' + clockOf(window.close) + ' on ' + dateLabel(state.date) + '.'));
         return panel;
       }
     }
@@ -936,7 +954,8 @@
       } else {
         state.paint();
       }
-      TW.clear(results);   // the last availability answer was for the old inputs
+      /* paintSlots owns the results region: it either clears the old availability
+         answer or puts the waiting-list panel there, so do not wipe it here. */
     }
 
     async function refreshDetail() {
