@@ -349,14 +349,24 @@ async function inPlaceChecks(failures) {
         else if (dateField.dataset.picker !== 'date') failures.push('bookings: date field is not the English picker');
         const guestFlags = collect(document.getElementById('view'), (node) => (node.className || '').includes('guest-badges'));
         if (!guestFlags.length) failures.push('bookings: guest history badges are not grouped for wrapping');
-        // Opening a booking is the path every outcome goes through; render it for real.
-        if (!clickByText(document.getElementById('view'), 'Details')) {
-          failures.push('bookings: no Details button to open');
+        /* Opening a booking is the path every outcome goes through; render it for real.
+           The ledger is grouped by day and lists the soonest booking first, which is
+           often a cancelled booking or one that has already started - neither renders
+           the confirmation control, by design. Open an open, future booking on purpose
+           so the check does not depend on the wall clock or on seed ordering. Only a
+           booking that can still be acted on carries "Cancel booking". */
+        const openRow = collect(document.getElementById('view'), (node) => node.tagName === 'TR'
+          && (node.textContent || '').includes('Cancel booking'))[0];
+        const details = openRow && collect(openRow, (node) => node.tagName === 'BUTTON'
+          && (node.textContent || '').trim() === 'Details')[0];
+        if (!details) {
+          failures.push('bookings: no open future booking with a Details button');
         } else {
+          details.dispatch('click');
           for (let tries = 0; tries < 40 && document.getElementById('layer').hidden; tries++) await tick(25);
           const sheet = document.getElementById('layer').textContent;
           if (!sheet.includes('Record an outcome')) failures.push('bookings: detail drawer did not open');
-          if (!sheet.includes('Confirmation')) failures.push('bookings: drawer has no confirmation control');
+          if (!sheet.includes('Confirmation')) failures.push('bookings: an open future booking has no confirmation control');
           else console.log('ok   bookings/detail drawer (' + sheet.length + ' chars)');
         }
       }
