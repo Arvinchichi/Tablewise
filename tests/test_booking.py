@@ -56,7 +56,7 @@ class BookingTests(ApiCase):
         self.assertEqual(self.call('reservations/%d' % rid)['reservation']['start_at'], moved)
         blocker = self.book(table=2, hour=12, duration=60)
         self.expect(409, self.call, 'reservations/%d/reschedule' % rid, {'start_at': local_iso(12, 0, 3), 'duration': 60}, method='POST')
-        self.assertIsNotNone(blocker)
+        self.assertNotEqual(blocker, rid)
 
     def test_diner_can_attach_a_note_to_their_booking(self):
         rid = self.book(hour=12, duration=60)
@@ -66,9 +66,14 @@ class BookingTests(ApiCase):
     def test_waiting_list_never_holds_the_table(self):
         query = {'restaurant_id': 1, 'start_at': local_iso(19, 0, 3), 'party_size': 2, 'duration': 60}
         before = {t['label'] for t in self.call('availability', query)['tables']}
-        self.call('waitlist', {'restaurant_id': 1, 'date': local_iso(19, 0, 3)[:10], 'from_min': 1140, 'to_min': 1200, 'party_size': 2})
+        request = self.call('waitlist', {'restaurant_id': 1, 'date': local_iso(19, 0, 3)[:10],
+                                         'from_min': 1140, 'to_min': 1200, 'party_size': 2})
         after = {t['label'] for t in self.call('availability', query)['tables']}
         self.assertEqual(after, before, 'a waiting-list request must not remove a table from availability')
+        listed = [r for r in self.call('waitlist', user=self.manager)['requests'] if r['id'] == request['id']]
+        self.assertTrue(listed, 'the request has to reach the waiting list it is for')
+        self.assertEqual(listed[0]['guest'], 'Alex Chen')
+        self.assertEqual((listed[0]['from_min'], listed[0]['to_min'], listed[0]['status']), (1140, 1200, 'active'))
 
     def test_a_sitting_must_finish_before_the_kitchen_closes(self):
         # Lunch closes at 14:30 and a 120-minute sitting from 13:00 would run to 15:00.

@@ -24,10 +24,13 @@ class CustomerTests(ApiCase):
     def test_availability_summary_is_per_party_size(self):
         day = local_iso(19, 0, 3)[:10]
         small = self.call('availability/summary', {'date': day, 'party_size': 2}, method='GET')['restaurants']
-        big = self.call('availability/summary', {'date': day, 'party_size': 8}, method='GET')['restaurants']
+        big = self.call('availability/summary', {'date': day, 'party_size': 12}, method='GET')['restaurants']
         self.assertEqual([r['id'] for r in small], [1, 2, 3])
         self.assertTrue(all(r['status'] == 'available' and r['next_slot'] for r in small))
-        self.assertRegex(big[0]['next_label'], r'^\d\d:\d\d$')
+        # The largest table in the demo seats eight, so a party of twelve cannot be
+        # seated anywhere: the summary has to say so rather than quote a time.
+        self.assertEqual([r['status'] for r in big], ['full', 'full', 'full'])
+        self.assertTrue(all(r['next_slot'] is None and r['next_label'] is None for r in big))
 
     def test_own_records_match_my_history(self):
         records = self.call('me/records', method='GET')
@@ -69,6 +72,23 @@ class CustomerTests(ApiCase):
         self.assertTrue(any(slot['status'] == 'past' for slot in page['grid']),
                         'the frozen clock is 12:40, so lunch starts must be past')
         self.assertTrue(all(slot['status'] != 'past' for slot in page['slots']))
+        # The one-line summary on the discover page follows the same rule.
+        summary = self.call('availability/summary', {'party_size': 2}, method='GET')['restaurants']
+        for row in summary:
+            if row['next_slot']:
+                self.assertGreater(row['next_label'], '12:40',
+                                   'a summary must not offer a time that has already gone')
+
+    def test_a_booked_out_time_is_marked_full_and_left_out_of_the_shortlist(self):
+        day = local_iso(19, 0, 4)[:10]
+        for table in (1, 2, 3, 4, 5, 6):
+            self.book(table=table, hour=19, days=4, duration=60)
+        page = self.call('restaurants/1', {'date': day, 'party_size': 2, 'duration': 60, 'slot_limit': 24},
+                         method='GET')
+        states = {slot['label']: slot['status'] for slot in page['grid']}
+        self.assertEqual(states.get('19:00'), 'full', 'every table is taken at seven')
+        self.assertNotIn('19:00', [slot['label'] for slot in page['slots']])
+        self.assertIn('20:00', [slot['label'] for slot in page['slots']], 'the sitting after is still free')
 
     def test_availability_summary_can_be_filtered_by_service(self):
         day = local_iso(18, 0, 3)[:10]
@@ -139,6 +159,35 @@ class CustomerTests(ApiCase):
         late = self.call('availability', {'restaurant_id': 1, 'start_at': local_iso(21, 0, 3), 'party_size': 2, 'duration': 120})
         self.assertFalse(late['open'], 'a 120-minute sitting at 21:00 would run past closing')
         self.assertTrue(late['next_slots'])
+
+
+class VenueClockTests(ApiCase):
+    """A venue keeps its own clock: the ledger's date filter follows it, not UTC."""
+
+    def test_the_date_filter_uses_the_venue_clock(self):
+        ember = {'id': 5, 'role': 'manager', 'restaurant_id': 2}
+        # A dining room on UTC-5: its 19:00 sitting starts at 00:00 the next day in
+        # UTC. Both demo timestamps land on the same date only because every seeded
+        # venue runs on Hong Kong time, so the difference has to be manufactured.
+        self.insert('UPDATE restaurants SET utc_offset_min=? WHERE id=?', (-300, 2))
+        db = app.connect()
+        try:
+            venue_day = app.local_today(db, 1) + dt.timedelta(days=4)
+        finally:
+            db.close()
+        start = app.to_utc(dt.datetime.combine(venue_day, dt.time(19, 0)), -300)
+        rid = self.insert('INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size) '
+                          'VALUES(3,7,2,?,?,2)',
+                          (start.isoformat(timespec='minutes'),
+                           (start + dt.timedelta(minutes=60)).isoformat(timespec='minutes')))
+        self.assertEqual(start.date(), venue_day + dt.timedelta(days=1),
+                         'the stored timestamp already belongs to the next UTC day')
+        own_day = self.call('reservations', {'date': venue_day.isoformat()}, ember, method='GET')
+        self.assertIn(rid, [row['id'] for row in own_day['reservations']],
+                      'the booking belongs to the venue day')
+        utc_day = self.call('reservations', {'date': start.date().isoformat()}, ember, method='GET')
+        self.assertNotIn(rid, [row['id'] for row in utc_day['reservations']],
+                         'the UTC day is not the venue day')
 
 
 if __name__ == '__main__':

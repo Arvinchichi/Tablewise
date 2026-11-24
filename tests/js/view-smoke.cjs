@@ -376,10 +376,13 @@ async function inPlaceChecks(failures) {
         if (!removes.length) failures.push('settings: service periods cannot be removed');
       }
       if (check.route === 'mine') {
-        const dateField = document.getElementById('mine-date');
+        /* Search the rendered tree: getElementById() in the fake DOM fabricates a
+           node for a missing id, so "the element is not null" proves nothing. */
+        const view = document.getElementById('view');
+        const dateField = collect(view, (node) => node.id === 'mine-date')[0];
         if (!dateField) failures.push('mine: no date filter');
         else if (dateField.dataset.picker !== 'date') failures.push('mine: date field is not the English picker');
-        if (!document.getElementById('mine-search')) failures.push('mine: no restaurant search');
+        if (!collect(view, (node) => node.id === 'mine-search').length) failures.push('mine: no restaurant search');
       }
       if (check.route === 'bookings') {
         const dateField = document.getElementById('filter-date');

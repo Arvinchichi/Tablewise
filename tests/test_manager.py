@@ -109,6 +109,16 @@ class ManagerTests(ApiCase):
         available = [t['label'] for t in self.call('availability', {'restaurant_id': 1, 'start_at': local_iso(12, 0, 3), 'party_size': 4, 'duration': 60})['tables']]
         self.assertNotIn('T06', available)
         self.assertFalse([t for t in self.call('dashboard', user=self.manager)['tables'] if t['label'] == 'T06'][0]['active'])
+        # A hidden table is not bookable any more, even though it still has seats.
+        self.expect(409, self.call, 'reservations',
+                    {'table_id': 6, 'start_at': local_iso(19, 0, 4), 'party_size': 6, 'duration': 60})
+
+    def test_a_new_table_joins_the_floor(self):
+        self.call('tables', {'label': 'T07', 'capacity': 4}, method='POST', user=self.manager)
+        self.assertIn('T07', [t['label'] for t in self.call('dashboard', user=self.manager)['tables']])
+        available = [t['label'] for t in self.call('availability', {
+            'restaurant_id': 1, 'start_at': local_iso(12, 0, 4), 'party_size': 4, 'duration': 60})['tables']]
+        self.assertIn('T07', available, 'a new table is bookable straight away')
 
     def test_insight_window_adds_up(self):
         data = self.call('insights', {'days': 30}, self.manager, method='GET')
