@@ -161,6 +161,36 @@ def day_slots(db, rid, day, party, duration, limit=3, label=None):
     return out
 
 
+def day_grid(db, rid, day, party, duration):
+    """Every start time the venue's grid offers that day, with its state.
+
+    `day_slots` stops at the first few bookable times, which is right for a
+    suggestion but hides the rest of the evening. This walks the whole grid so the
+    diner page can show a full 19:00 as full, or say that lunch is over, instead of
+    leaving a gap where a time used to be.
+    """
+    off = offset_of(db, rid)
+    grid = venue_grid(db, rid)
+    stamp = now()
+    rows = []
+    periods = db.execute('SELECT * FROM service_periods WHERE restaurant_id=? AND weekday=? ORDER BY open_min',
+                         (rid, day.weekday())).fetchall()
+    for period in periods:
+        for minutes in range(period['open_min'], period['close_min'] - duration + 1, grid):
+            start = to_utc(dt.datetime.combine(day, dt.time(minutes // 60, minutes % 60)), off)
+            end = start + dt.timedelta(minutes=duration)
+            start_iso = start.isoformat(timespec='minutes')
+            if start <= stamp:
+                status = 'past'
+            elif free_tables(db, rid, start_iso, end.isoformat(timespec='minutes'), party):
+                status = 'open'
+            else:
+                status = 'full'
+            rows.append({'start_at': start_iso, 'label': clock_of(minutes),
+                         'meal': period['label'], 'status': status})
+    return rows
+
+
 def guest_rule():
     return {'completed_window': 20, 'min_samples': NO_SHOW_MIN_SAMPLES, 'ratio': NO_SHOW_RATIO}
 
@@ -501,10 +531,13 @@ def dispatch(path, method, data, user, db):
             raise APIError(400, 'Invalid duration')
         require_duration(db, rid, duration)
         slot_limit = max(1, min(int(data.get('slot_limit') or 6), 24))
+        wanted = str(data.get('period') or '') or None
+        grid = day_grid(db, rid, day, party, duration)
+        slots = [slot for slot in grid
+                 if slot['status'] == 'open' and (not wanted or slot['meal'] == wanted)]
         return {'restaurant': venue, 'service_periods': periods, 'date': day.isoformat(),
                 'durations': durations, 'duration': duration, 'slot_interval_min': venue_grid(db, rid),
-                'slots': [{'start_at': s, 'label': to_local(s, offset_of(db, rid)).strftime('%H:%M')}
-                          for s in day_slots(db, rid, day, party, duration, limit=slot_limit, label=str(data.get('period') or '') or None)]}
+                'slots': slots[:slot_limit], 'grid': grid}
 
     if parts == ['tables'] and method == 'POST':
         require(manager, 403, 'Manager access required')
@@ -554,17 +587,30 @@ def dispatch(path, method, data, user, db):
                 result['next_slots'] = day_slots(db, requested, day + dt.timedelta(days=1), party, minutes)
         if data.get('nearby'):
             off = offset_of(db, requested)
-            day = to_local(start, off).date()
-            nearby = []
-            for shift in (0, 1, -1, 2):
+            wanted_at = to_local(start, off)
+            day = wanted_at.date()
+            nearby, seen = [], {start}
+
+            def add_nearby(slot):
+                if slot in seen or len(nearby) >= 3:
+                    return
+                seen.add(slot)
+                nearby.append({'start_at': slot, 'label': to_local(slot, off).strftime('%a %H:%M')})
+
+            # Closest free times on the same day first, so a sold-out 19:00 suggests
+            # 19:30 rather than the first lunch sitting of the day.
+            same_day = []
+            for slot in day_slots(db, requested, day, party, minutes, limit=24):
+                gap = abs((to_local(slot, off) - wanted_at).total_seconds()) / 60
+                same_day.append((gap, slot))
+            for _, slot in sorted(same_day):
+                add_nearby(slot)
+            # Only when that day has nothing left to offer do other dates follow.
+            for shift in (1, -1):
                 if len(nearby) >= 3:
                     break
-                candidate_day = day + dt.timedelta(days=shift)
-                for slot in day_slots(db, requested, candidate_day, party, minutes, limit=3):
-                    if slot != start and slot not in [n['start_at'] for n in nearby]:
-                        nearby.append({'start_at': slot, 'label': to_local(slot, off).strftime('%a %H:%M')})
-                    if len(nearby) >= 3:
-                        break
+                for slot in day_slots(db, requested, day + dt.timedelta(days=shift), party, minutes, limit=3):
+                    add_nearby(slot)
             result['nearby'] = nearby
         return result
 

@@ -97,24 +97,29 @@
 
 .slot-panel h2 { margin-bottom: 12px; }
 .slot-controls { margin-bottom: 16px; }
-/* Four controls share one row on wide screens; the sitting and meal chips are
+/* Party, date and sitting share one row on wide screens; the sitting chips are
    the widest, so trim their side padding before the grid drops to two columns. */
 .slot-controls .chip { padding-left: 10px; padding-right: 10px; }
-.slot-strip {
-  display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 10px;
-  scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch;
+/* One row per meal. The whole grid is shown, so a missing time means "no service"
+   or "already gone", never "the list was cut short". */
+.slot-strip { display: flex; flex-direction: column; gap: 8px; padding: 2px 0 6px; }
+.slot-group { display: grid; grid-template-columns: 58px minmax(0, 1fr); align-items: start; gap: 10px; }
+.slot-group-label {
+  padding-top: 9px; font-size: 11px; font-weight: 600; letter-spacing: 1.2px;
+  text-transform: uppercase; color: var(--muted);
 }
+.slot-group-chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 38px; }
 .slot-chip {
-  display: inline-flex; flex: 0 0 auto; flex-direction: column; align-items: center;
-  justify-content: center; gap: 1px;
-  min-width: 92px; min-height: 50px; padding: 6px 12px;
-  font-variant-numeric: tabular-nums; scroll-snap-align: start;
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 72px; min-height: 38px; padding: 6px 12px;
+  font-size: 14px; font-variant-numeric: tabular-nums;
 }
-.slot-service {
-  font-size: 10px; letter-spacing: 1px; text-transform: uppercase; color: var(--muted);
-}
-.slot-chip[aria-pressed="true"] .slot-service { color: var(--accent-soft); }
-.slot-empty { margin: 2px 0 0; }
+/* A full time stays on screen, and stays clickable, so the gap means something. */
+.slot-chip.is-full { border-style: dashed; background: transparent; color: var(--muted); }
+.slot-chip.is-full:hover { border-color: var(--line); background: var(--paper); }
+.slot-ended { font-size: 13px; color: var(--muted); }
+.slot-hint { margin: 6px 0 0; font-size: 12.5px; }
+.slot-empty { margin: 6px 0 0; }
 
 .venue-actions {
   display: flex; align-items: center; justify-content: space-between;
@@ -223,8 +228,8 @@
   .filter-grid-split .span-6 { grid-column: span 2; }
 }
 
-/* Four controls leave the sitting/meal chip groups too narrow below this width
-   to keep 60/90/120 min and Any/Lunch/Dinner on one line. */
+/* Three controls leave the sitting chips too narrow below this width to keep
+   60/90/120 min on one line. */
 @media (min-width: 761px) and (max-width: 1100px) {
   .slot-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -234,7 +239,8 @@
   .filter-grid-split .span-3,
   .filter-grid-split .span-6 { grid-column: span 1; }
   .venue-card { padding: 14px; }
-  .slot-strip { margin: 0 -16px; padding-left: 16px; padding-right: 16px; }
+  .slot-group { grid-template-columns: 1fr; gap: 4px; }
+  .slot-group-label { padding-top: 0; }
   .venue-actions {
     position: sticky; bottom: 0; z-index: 1;
     padding-bottom: 10px; background: var(--card);

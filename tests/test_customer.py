@@ -50,6 +50,26 @@ class CustomerTests(ApiCase):
         self.assertTrue(dinner['slots'])
         self.assertTrue(all(int(slot['label'][:2]) >= 17 for slot in dinner['slots']))
 
+    def test_venue_page_returns_the_whole_timetable(self):
+        day = local_iso(18, 0, 3)[:10]
+        page = self.call('restaurants/1', {'date': day, 'party_size': 2, 'slot_limit': 6}, method='GET')
+        grid = page['grid']
+        self.assertTrue(grid, 'a service day must expose its whole grid')
+        self.assertEqual({slot['meal'] for slot in grid}, {'Lunch', 'Dinner'})
+        self.assertTrue(all(slot['status'] in ('open', 'full', 'past') for slot in grid))
+        self.assertEqual([slot['start_at'] for slot in page['slots']],
+                         [slot['start_at'] for slot in grid if slot['status'] == 'open'][:6],
+                         'slots stays the bookable shortlist, still capped by slot_limit')
+        self.assertGreater(len(grid), len(page['slots']),
+                           'the diner page must see times past the six-slot shortlist')
+
+    def test_past_times_stay_in_the_grid_but_never_in_the_shortlist(self):
+        today = local_iso(12, 40, 0)[:10]
+        page = self.call('restaurants/1', {'date': today, 'party_size': 2}, method='GET')
+        self.assertTrue(any(slot['status'] == 'past' for slot in page['grid']),
+                        'the frozen clock is 12:40, so lunch starts must be past')
+        self.assertTrue(all(slot['status'] != 'past' for slot in page['slots']))
+
     def test_availability_summary_can_be_filtered_by_service(self):
         day = local_iso(18, 0, 3)[:10]
         summary = self.call('availability/summary', {'date': day, 'party_size': 2, 'period': 'Dinner'}, method='GET')

@@ -379,7 +379,6 @@
       id: id,
       party: partySize(query.party, 2),
       date: query.date || todayIso(),
-      period: PERIODS.some((item) => item.value === query.period) ? query.period : 'any',
       /* null on the first load: the API's own default sitting applies, then the
          response tells us which one it used (see loadDetail). */
       duration: null,
@@ -674,39 +673,58 @@
         }
       });
       controls.append(sittingBlock);
-      const periodBlock = chipGroup({
-        id: 'venue-period-label',
-        label: 'Meal',
-        items: PERIODS,
-        value: state.period,
-        onPick: (value) => {
-          state.period = value;
-          periodBlock.sync(value);
-          paintSlots();
-        }
-      });
-      controls.append(periodBlock);
       panel.append(controls);
 
       const strip = TW.el('div', null, 'slot-strip', { role: 'group', 'aria-label': 'Available times on ' + dateLabel(state.date) });
       const empty = TW.el('p', null, 'muted slot-empty');
+      const hint = TW.el('p', null, 'muted slot-hint');
       const actions = TW.el('div', null, 'venue-actions');
-      TW.append(panel, strip, empty, actions);
+      TW.append(panel, strip, empty, hint, actions);
       slotHost.append(panel);
       /* The times currently in the strip, so a pick does not rebuild them. */
       let shown = null;
       state.paint = paintSlots;
       paintSlots();
 
-      function visibleSlots() {
-        if (state.period === 'any') return state.slots;
-        const wanted = state.period === 'lunch' ? 'Lunch' : 'Dinner';
-        return state.slots.filter((slot) => serviceOf(slot.label) === wanted);
+      function slotsFor(meal) {
+        return state.slots.filter((slot) => (slot.meal || serviceOf(slot.label)) === meal);
+      }
+
+      /* A slot without a status comes from the older bookable-only list. */
+      function openSlots() {
+        return state.slots.filter((slot) => slot.status !== 'full' && slot.status !== 'past');
+      }
+
+      function periodOf(meal) {
+        const weekday = weekdayOf(state.date);
+        return state.periods
+          .filter((period) => Number(period.weekday) === weekday && period.label === meal)
+          .sort((a, b) => a.open_min - b.open_min)[0] || null;
+      }
+
+      function lastSitting() {
+        const labels = state.slots.filter((slot) => slot.status !== 'past').map((slot) => slot.label).sort();
+        return labels.length ? labels[labels.length - 1] : '';
+      }
+
+      /* One row per meal: the whole grid, minus the times that are already gone. */
+      function mealGroups() {
+        return ['Lunch', 'Dinner']
+          .map((meal) => {
+            const all = slotsFor(meal);
+            return {
+              meal,
+              served: all.length > 0,
+              live: all.filter((slot) => slot.status !== 'past'),
+              period: periodOf(meal)
+            };
+          })
+          .filter((group) => group.served);
       }
 
       function paintActions() {
         TW.clear(actions);
-        if (!state.slots.length) {
+        if (!openSlots().length) {
           actions.style.display = 'none';
           return;
         }
@@ -738,65 +756,102 @@
       }
 
       function paintSlots() {
-        if (!state.slots.length) {
+        const last = lastSitting();
+        hint.textContent = last ? (state.date === todayIso() ? 'Last sitting today: ' : 'Last sitting: ') + last : '';
+        hint.hidden = !hint.textContent;
+
+        if (!openSlots().length) {
           shown = null;
           TW.clear(strip);
           empty.hidden = false;
-          empty.textContent = dayHasService()
+          empty.textContent = state.slots.length
             ? 'No tables left on ' + dateLabel(state.date) + ' for ' + guests(state.party) + '.'
-            : 'No service on this date.';
+            : (dayHasService() ? 'No times left on ' + dateLabel(state.date) + '.' : 'No service on this date.');
           paintActions();
           TW.clear(results).append(noSlotPanel());
           return;
         }
-        let list = visibleSlots();
-        if (!list.length) {
-          empty.hidden = false;
-          empty.textContent = 'No ' + state.period + ' times left on ' + dateLabel(state.date) + '. Showing every remaining time.';
-          state.period = 'any';
-          periodBlock.sync('any');
-          list = state.slots;
-        } else {
-          empty.hidden = true;
+        const list = mealGroups();
+        empty.hidden = true;
+        empty.textContent = '';
+        if (list.some((group) => group.live.some((slot) => slot.status === 'full'))) {
+          const legend = 'Dashed times are fully booked — pick one for nearby times.';
+          hint.textContent = hint.textContent ? hint.textContent + ' · ' + legend : legend;
+          hint.hidden = false;
         }
         /* Rebuild the strip only when the times themselves changed. Picking a time
            is a pressed-state change: the chip under the guest's finger stays. */
-        const key = list.map((slot) => slot.start_at).join('|');
+        const key = list.map((group) => group.meal + ':' + group.live.map((slot) => slot.start_at + slot.status).join(','))
+          .join('|');
         if (key !== shown) {
           shown = key;
           TW.clear(strip);
           strip.setAttribute('aria-label', 'Available times on ' + dateLabel(state.date));
-          list.forEach((slot) => {
-            const chip = TW.button(slot.label, 'chip slot-chip', () => {
-              state.selected = slot.start_at;
-              state.selectedLabel = slot.label;
-              paintSlots();
-            });
-            chip.append(TW.el('span', serviceOf(slot.label), 'slot-service'));
-            strip.append(chip);
+          list.forEach((group) => {
+            const row = TW.el('div', null, 'slot-group');
+            row.append(TW.el('span', group.meal, 'slot-group-label'));
+            const chips = TW.el('div', null, 'slot-group-chips');
+            if (!group.live.length) {
+              chips.append(TW.el('span', 'ended ' + clockOf(Number(group.period ? group.period.close_min : 0)), 'slot-ended'));
+            } else {
+              group.live.forEach((slot) => {
+                const full = slot.status === 'full';
+                const chip = TW.button(slot.label, 'chip slot-chip' + (full ? ' is-full' : ''), () => {
+                  state.selected = slot.start_at;
+                  state.selectedLabel = slot.label;
+                  paintSlots();
+                  /* A full time cannot be picked, but tapping it still helps: the
+                     availability panel offers nearby times and the waiting list. */
+                  if (full) checkAvailability();
+                });
+                if (full) {
+                  chip.setAttribute('aria-label', slot.label + ' — fully booked. Shows nearby times and the waiting list.');
+                  chip.setAttribute('title', 'Fully booked — see nearby times');
+                }
+                chips.append(chip);
+              });
+            }
+            row.append(chips);
+            strip.append(row);
           });
         }
-        Array.prototype.forEach.call(strip.children, (chip, index) => {
-          chip.setAttribute('aria-pressed', list[index] && list[index].start_at === state.selected ? 'true' : 'false');
+        const flat = [];
+        list.forEach((group) => group.live.forEach((slot) => flat.push(slot)));
+        Array.prototype.forEach.call(strip.querySelectorAll('.slot-chip'), (chip, index) => {
+          /* A sold-out time can be inspected but never looks "chosen": the dark
+             pressed style would promise a table that is not there. */
+          const picked = flat[index] && flat[index].start_at === state.selected && flat[index].status !== 'full';
+          chip.setAttribute('aria-pressed', picked ? 'true' : 'false');
         });
         paintActions();
       }
 
+      /* The first service period of that date; used for the waiting-list window
+         when the whole day is gone. */
       function periodForDate() {
         const weekday = weekdayOf(state.date);
-        const wanted = state.period === 'lunch' ? 'Lunch' : state.period === 'dinner' ? 'Dinner' : '';
-        const matching = state.periods.filter((period) => Number(period.weekday) === weekday
-          && (!wanted || period.label === wanted));
+        const matching = state.periods
+          .filter((period) => Number(period.weekday) === weekday)
+          .sort((a, b) => a.open_min - b.open_min);
         return matching.length ? matching[0] : null;
       }
 
       function noSlotPanel() {
         const panel = TW.el('section', null, 'panel results-panel');
-        const open = dayHasService();
-        panel.append(TW.el('h2', (open ? 'Fully booked on ' : 'Closed on ') + dateLabel(state.date)));
-        panel.append(TW.el('p', open
-          ? 'Every table is taken for ' + guests(state.party) + ' that day. Try another date, or ask us to notify you.'
-          : (state.restaurant.name || 'This restaurant') + ' does not serve on ' + FULL_DAYS[weekdayOf(state.date)] + '. Pick another date below.', 'muted'));
+        const serves = dayHasService();
+        const over = serves && state.slots.length > 0
+          && !state.slots.some((slot) => slot.status === 'open' || slot.status === 'full');
+        if (!serves) {
+          panel.append(TW.el('h2', 'Closed on ' + dateLabel(state.date)));
+          panel.append(TW.el('p', (state.restaurant.name || 'This restaurant') + ' does not serve on '
+            + FULL_DAYS[weekdayOf(state.date)] + '. Pick another date below.', 'muted'));
+        } else if (over) {
+          panel.append(TW.el('h2', 'Service is over on ' + dateLabel(state.date)));
+          panel.append(TW.el('p', 'The last sitting has passed. Pick another date below, or book ahead for tomorrow.', 'muted'));
+        } else {
+          panel.append(TW.el('h2', 'Fully booked on ' + dateLabel(state.date)));
+          panel.append(TW.el('p', 'Every table is taken for ' + guests(state.party) + ' that day. Try another date, or ask us to notify you.', 'muted'));
+        }
         panel.append(TW.el('h3', 'Try another date'));
         const dates = TW.el('div', null, 'chip-group', { role: 'group', 'aria-label': 'Try another date' });
         [1, 2, 3].forEach((shift) => {
@@ -807,7 +862,7 @@
           }));
         });
         panel.append(dates);
-        if (!open) return panel;
+        if (!serves || over) return panel;
         const period = periodForDate();
         if (!period) return panel;
         panel.append(waitlistBlock(state.date, period.open_min, period.close_min,
@@ -862,7 +917,9 @@
       const duration = detail.duration || state.duration || FALLBACK_SITTING;
       state.restaurant = detail.restaurant || {};
       state.periods = detail.service_periods || [];
-      state.slots = detail.slots || [];
+      /* `grid` is the whole timetable (open / full / past); `slots` is the older
+         bookable-only list and stays as a fallback for an older server. */
+      state.slots = detail.grid || detail.slots || [];
       state.durations = durations.length ? durations : [duration];
       state.duration = duration;
       state.selected = null;
