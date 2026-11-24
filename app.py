@@ -241,7 +241,150 @@ def ensure_free_slot(db, rid, weekday, label, open_min, close_min, exclude=None)
         raise APIError(409, 'A period with that name already exists that day')
 
 
-def init_db():
+def _nth_table(db, rid, index):
+    return db.execute('SELECT id FROM dining_tables WHERE restaurant_id=? ORDER BY label', (rid,)).fetchall()[index - 1][0]
+
+
+def _slot_bounds(db, rid, day, minutes, duration=90):
+    start = to_utc(dt.datetime.combine(day, dt.time(minutes // 60, minutes % 60)), offset_of(db, rid))
+    return start, start + dt.timedelta(minutes=duration)
+
+
+def _showcase_past_status(offset, index, user_id):
+    """Mostly attended, with one guest whose recent record earns the no-show badge.
+
+    Alex (user 1) had a clean month and then a bad ten days - exactly the pattern
+    the risk rule exists to surface. Taylor (user 3) is the well-behaved control.
+    """
+    if user_id == 1:
+        if offset <= 10 and (offset + index) % 2 == 0:
+            return 'no_show'
+    elif (offset * 2 + index) % 9 == 0:
+        return 'no_show'
+    if (offset * 5 + index) % 19 == 0:
+        return 'cancelled'
+    return 'attended'
+
+
+def _seed_showcase_row(db, rid, table_id, user_id, party, day, minutes, status, source, note, manager, confirm=False):
+    start, end = _slot_bounds(db, rid, day, minutes)
+    start_iso, end_iso = start.isoformat(timespec='minutes'), end.isoformat(timespec='minutes')
+    capacity = db.execute('SELECT capacity FROM dining_tables WHERE id=?', (table_id,)).fetchone()[0]
+    if party > capacity:
+        return False   # a plan row that does not fit this table is simply skipped
+    busy = db.execute("SELECT 1 FROM reservations WHERE table_id=? AND status!='cancelled' "
+                      "AND start_at<? AND end_at>? LIMIT 1", (table_id, end_iso, start_iso)).fetchone()
+    if busy:
+        return False   # one of the scripted demo rows already owns that table
+    stamp = now().isoformat(timespec='minutes')
+    row = db.execute(
+        "INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status,source,note,"
+        "confirmed_at,confirmed_by) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (user_id, table_id, rid, start_iso, end_iso, party, status, source, note,
+         stamp if confirm else None, manager if confirm else None)).lastrowid
+    if status in ('attended', 'no_show'):
+        db.execute('INSERT INTO attendance_records(reservation_id,outcome,recorded_by,recorded_at) VALUES(?,?,?,?)',
+                   (row, status, manager, (end + dt.timedelta(minutes=10)).isoformat(timespec='minutes')))
+    return True
+
+
+def seed_showcase(db, today):
+    """Fill the demo venues with four weeks of business, for screenshots and demos.
+
+    `init_db()` is a story: nine rows, one per edge case, which is what the tests
+    and the walkthrough drive. This layer keeps those rows and adds enough density
+    that Today, the ledger, insights and the waiting list all have something to
+    show. Everything stays deterministic - no random seed - and goes through the
+    same triggers as a real booking.
+    """
+    jade = [
+        # minutes, table index (1-6), party, source, note
+        (690, 1, 2, 'online', None),                                  # 11:30
+        (720, 3, 4, 'phone', 'Birthday cake in the walk-in.'),
+        (750, 5, 6, 'online', 'Large table by the window.'),
+        (780, 2, 2, 'walk_in', None),
+        (1050, 4, 4, 'online', None),                                 # 17:30, hands over to 19:10
+        (1080, 6, 8, 'phone', 'Company dinner, one bill.'),
+        (1110, 5, 6, 'online', None),
+        (1140, 2, 2, 'walk_in', None),
+        (1150, 4, 4, 'online', 'Ten-minute handover on T04.'),
+        (1200, 1, 2, 'phone', None),
+        (1230, 3, 4, 'online', None),
+    ]
+    ember = [
+        (720, 3, 4, 'online', None),
+        (1080, 1, 2, 'phone', None),
+        (1140, 5, 6, 'online', None),
+        (1200, 4, 4, 'walk_in', None),
+    ]
+    venues = [(1, 2, jade), (2, 5, ember)]
+    now_iso = now().isoformat(timespec='minutes')
+    # Which slots fill first on a busy night, so a quiet day loses the late tables
+    # instead of always looking like a half-finished lunch.
+    orders = {1: [7, 5, 10, 2, 4, 8, 0, 9, 6, 3, 1], 2: [2, 0, 3, 1]}
+    # Weekday demand (Mon=0): a full Saturday, a slow Monday, a visible weekend shape.
+    curve = {0: 5, 1: 6, 2: 6, 3: 7, 4: 9, 5: 11, 6: 8}
+
+    def booked_slots(rid, plan, day, offset):
+        base = curve[day.weekday()]
+        wobble = (offset * 5) % 3 - 1          # -1 / 0 / +1, deterministic
+        bump = 2 if offset % 9 == 0 else 0     # the occasional busy night
+        dip = 2 if offset % 11 == 0 else 0     # and the occasional washout
+        wanted = max(3, min(len(plan), base + wobble + bump - dip))
+        if rid == 2:
+            wanted = max(2, round(wanted * len(plan) / len(jade)))
+        return orders[rid][:wanted]
+
+    for offset in range(1, 29):
+        day = today - dt.timedelta(days=offset)
+        for rid, manager, plan in venues:
+            for index in booked_slots(rid, plan, day, offset):
+                minutes, table_index, party, source, note = plan[index]
+                user_id = 1 if index % 2 == 0 else 3
+                status = _showcase_past_status(offset, index, user_id)
+                _seed_showcase_row(db, rid, _nth_table(db, rid, table_index), user_id,
+                                   party, day, minutes, status, source, note, manager)
+
+    for offset in range(1, 4):
+        day = today + dt.timedelta(days=offset)
+        for rid, manager, plan in venues:
+            for index in booked_slots(rid, plan, day, offset):
+                minutes, table_index, party, source, note = plan[index]
+                _seed_showcase_row(db, rid, _nth_table(db, rid, table_index), 1 if index % 2 == 0 else 3,
+                                   party, day, minutes, 'booked', source, note, manager,
+                                   confirm=(index + offset) % 4 == 1)
+
+    # Today: reconcile against the clock, so the shift opens with work in progress
+    # rather than with eight rows that all claim to be resolved.
+    for rid, manager, plan in venues:
+        for index, (minutes, table_index, party, source, note) in enumerate(plan):
+            start, end = _slot_bounds(db, rid, today, minutes)
+            start_iso, end_iso = start.isoformat(timespec='minutes'), end.isoformat(timespec='minutes')
+            if index == 10:
+                status, confirm = 'cancelled', False
+            elif end_iso <= now_iso:
+                # One ended sitting is deliberately left unresolved (index 3).
+                status, confirm = ('booked' if index == 3 else 'attended'), False
+            else:
+                status = 'booked'
+                confirm = start_iso > now_iso and index in (1, 6)
+            _seed_showcase_row(db, rid, _nth_table(db, rid, table_index), 1 if index % 2 == 0 else 3,
+                               party, today, minutes, status, source, note, manager, confirm)
+
+    for days, open_min, close_min, party, status, note in [
+        (2, 1140, 1230, 2, 'active', 'Any table near the window.'),
+        (3, 690, 780, 4, 'notified', 'Birthday, would love the corner table.'),
+        (5, 1080, 1170, 6, 'active', 'Large party, flexible on the time.'),
+    ]:
+        db.execute('INSERT INTO waitlist_requests(user_id,restaurant_id,date,from_min,to_min,party_size,note,status,created_at) '
+                   'VALUES(?,1,?,?,?,?,?,?,?)',
+                   (1, (today + dt.timedelta(days=days)).isoformat(), open_min, close_min, party, note, status, now_iso))
+
+    for uid in (1, 3):
+        refresh_risk(db, uid)
+
+
+def init_db(showcase=False):
     db = connect()
     try:
         db.execute('PRAGMA journal_mode=WAL')
@@ -258,22 +401,36 @@ def init_db():
                     ('manager@demo.test', 'Jamie Wong', 'manager', restaurants['Jade & Juniper']),
                     ('other@demo.test', 'Taylor Lee', 'customer', None),
                     ('manager2@demo.test', 'Robin Chan', 'manager', restaurants['Jade & Juniper']),
-                    ('manager3@demo.test', 'Sam Patel', 'manager', restaurants['Ember Kitchen'])]
+                    ('manager3@demo.test', 'Sam Patel', 'manager', restaurants['Ember Kitchen']),
+                    ('newbie@demo.test', 'Mia Chen', 'customer', None)]
         for email, name, role, rid in accounts:
             db.execute('INSERT INTO users(email,name,password,role,restaurant_id) VALUES(?,?,?,?,?)', (email, name, password('Demo12345!'), role, rid))
+        # Three venues, three configurations: the grid, the sittings, the tables and
+        # the hours are per-venue settings, and the demo has to show that they differ.
+        configs = {
+            'Jade & Juniper': {'grid': 30, 'durations': (60, 90, 120), 'tables': (2, 2, 4, 4, 6, 8),
+                               'weekdays': range(0, 7), 'lunch': (690, 870), 'dinner': (1050, 1320)},
+            'Ember Kitchen': {'grid': 15, 'durations': (60, 90), 'tables': (2, 2, 4, 4, 6, 8),
+                              'weekdays': range(0, 7), 'lunch': (720, 870), 'dinner': (1020, 1380)},
+            # The omakase counter: two eight-seat tables, one 120-minute sitting,
+            # dinner only, closed on Mondays.
+            'Sora Dining': {'grid': 30, 'durations': (120,), 'tables': (8, 8),
+                            'weekdays': range(1, 7), 'lunch': None, 'dinner': (1080, 1350)},
+        }
         for index, name in enumerate(restaurants):
             rid = restaurants[name]
-            for minutes in (60, 90, 120):
+            cfg = configs[name]
+            db.execute('UPDATE restaurants SET slot_interval_min=? WHERE id=?', (cfg['grid'], rid))
+            for minutes in cfg['durations']:
                 db.execute('INSERT INTO venue_durations(restaurant_id,minutes) VALUES(?,?)', (rid, minutes))
-            for i, cap in enumerate([2, 2, 4, 4, 6, 8], 1):
+            for i, cap in enumerate(cfg['tables'], 1):
                 db.execute('INSERT INTO dining_tables(restaurant_id,label,capacity) VALUES(?,?,?)', (rid, f'T{i:02}', cap))
-            # Sora Dining closes on Mondays to exercise "no service today".
-            weekdays = range(1, 7) if name == 'Sora Dining' else range(0, 7)
-            lunch = (690, 870) if name == 'Sora Dining' else (690, 870)
-            dinner = (1080, 1350) if name == 'Sora Dining' else (1050, 1320)
-            for weekday in weekdays:
-                db.execute('INSERT INTO service_periods(restaurant_id,weekday,label,open_min,close_min) VALUES(?,?,?,?,?)', (rid, weekday, 'Lunch', lunch[0], lunch[1]))
-                db.execute('INSERT INTO service_periods(restaurant_id,weekday,label,open_min,close_min) VALUES(?,?,?,?,?)', (rid, weekday, 'Dinner', dinner[0], dinner[1]))
+            for weekday in cfg['weekdays']:
+                if cfg['lunch']:
+                    db.execute('INSERT INTO service_periods(restaurant_id,weekday,label,open_min,close_min) VALUES(?,?,?,?,?)',
+                               (rid, weekday, 'Lunch', cfg['lunch'][0], cfg['lunch'][1]))
+                db.execute('INSERT INTO service_periods(restaurant_id,weekday,label,open_min,close_min) VALUES(?,?,?,?,?)',
+                           (rid, weekday, 'Dinner', cfg['dinner'][0], cfg['dinner'][1]))
         # Seed completed history so the no-show rule is demonstrable (4 outcomes, 2 no-shows).
         # The channels are mixed so the source breakdown has something to divide.
         today = local_today(db, 1)
@@ -304,6 +461,40 @@ def init_db():
                    (table_venue(db, 2), evening.isoformat(timespec='minutes'), (evening + dt.timedelta(minutes=90)).isoformat(timespec='minutes')))
         db.execute('INSERT INTO waitlist_requests(user_id,restaurant_id,date,from_min,to_min,party_size,note,status,created_at) VALUES(3,1,?,?,?,?,?,?,?)',
                    ((today + dt.timedelta(days=1)).isoformat(), 1140, 1200, 2, 'Any table near the window.', 'active', now().isoformat(timespec='minutes')))
+        # A sold-out evening and a sold-out day, so "fully booked" is one click away
+        # instead of six manual bookings. Both are owned by guests other than the
+        # customer demo account, whose own history stays the four-row story.
+        # A sold-out evening at Ember (six tables, one sitting) sits on a date the
+        # story rows do not touch, so "fully booked" is one click away without
+        # disturbing the Jade walkthrough or the tests that edit its tables.
+        sold_out_day = today + dt.timedelta(days=7)
+        evening = to_utc(dt.datetime.combine(sold_out_day, dt.time(20, 0)), 480)
+        ember_tables = [row[0] for row in db.execute('SELECT id FROM dining_tables WHERE restaurant_id=2 ORDER BY label')]
+        for index, table_id in enumerate(ember_tables):
+            db.execute("INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status,source) "
+                       "VALUES(?,?,2,?,?,2,'booked','online')",
+                       (3 if index % 2 == 0 else 6, table_id, evening.isoformat(timespec='minutes'),
+                        (evening + dt.timedelta(minutes=90)).isoformat(timespec='minutes')))
+        # Sora has two counter tables and one 120-minute sitting, so filling the day
+        # takes four bookings: 18:00-20:00 and 20:00-22:00 on each table blocks every
+        # start time, and the customer page shows the whole day as sold out.
+        sora_day = today + dt.timedelta(days=6)
+        while not db.execute('SELECT 1 FROM service_periods WHERE restaurant_id=3 AND weekday=?',
+                             (sora_day.weekday(),)).fetchone():
+            sora_day += dt.timedelta(days=1)
+        sora_tables = [row[0] for row in db.execute('SELECT id FROM dining_tables WHERE restaurant_id=3 ORDER BY label')]
+        for index, table_id in enumerate(sora_tables):
+            for start_min in (1080, 1200):
+                start = to_utc(dt.datetime.combine(sora_day, dt.time(start_min // 60, start_min % 60)), 480)
+                db.execute("INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status,source) "
+                           "VALUES(?,?,3,?,?,2,'booked','online')",
+                           (3 if index == 0 else 6, table_id, start.isoformat(timespec='minutes'),
+                            (start + dt.timedelta(minutes=120)).isoformat(timespec='minutes')))
+        db.execute('INSERT INTO waitlist_requests(user_id,restaurant_id,date,from_min,to_min,party_size,note,status,created_at) VALUES(3,3,?,?,?,?,?,?,?)',
+                   (sora_day.isoformat(), 1080, 1350, 2, 'Anything that opens up — we are flexible.', 'notified',
+                    now().isoformat(timespec='minutes')))
+        if showcase:
+            seed_showcase(db, today)
         refresh_risk(db, 1)
         db.commit()
         # Give the planner real statistics instead of its built-in guesses; on a
@@ -1158,7 +1349,8 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--init', action='store_true')
-    parser.add_argument('--profile', choices=('demo', 'large'), default='demo')
+    parser.add_argument('--profile', choices=('demo', 'showcase', 'large'), default='demo',
+                        help='demo = nine scripted rows; showcase = four weeks of dense demo data; large = synthetic scale test')
     parser.add_argument('--venues', type=int, default=12, help='large profile: number of restaurants')
     parser.add_argument('--customers', type=int, default=500, help='large profile: number of customers')
     parser.add_argument('--days', type=int, default=730, help='large profile: days of history')
@@ -1171,6 +1363,9 @@ if __name__ == '__main__':
         if args.profile == 'demo':
             init_db()
             print('Demo database initialized.')
+        elif args.profile == 'showcase':
+            init_db(showcase=True)
+            print('Showcase database initialized (four weeks of demo bookings).')
         else:
             counts = init_large(args.venues, args.customers, args.days, args.bookings)
             print('Large profile initialized: ' + ', '.join(f'{name}={value}' for name, value in counts.items()))
