@@ -250,7 +250,7 @@ def _slot_bounds(db, rid, day, minutes, duration=90):
     return start, start + dt.timedelta(minutes=duration)
 
 
-def _showcase_past_status(offset, index, user_id):
+def _demo_past_status(offset, index, user_id):
     """Mostly attended, with one guest whose recent record earns the no-show badge.
 
     Alex (user 1) had a clean month and then a bad ten days - exactly the pattern
@@ -266,8 +266,8 @@ def _showcase_past_status(offset, index, user_id):
     return 'attended'
 
 
-def _seed_showcase_row(db, rid, table_id, user_id, party, day, minutes, status, source, note, manager, confirm=False):
-    start, end = _slot_bounds(db, rid, day, minutes)
+def _seed_demo_row(db, rid, table_id, user_id, party, day, minutes, status, source, note, manager, confirm=False, duration=90):
+    start, end = _slot_bounds(db, rid, day, minutes, duration)
     start_iso, end_iso = start.isoformat(timespec='minutes'), end.isoformat(timespec='minutes')
     capacity = db.execute('SELECT capacity FROM dining_tables WHERE id=?', (table_id,)).fetchone()[0]
     if party > capacity:
@@ -288,14 +288,15 @@ def _seed_showcase_row(db, rid, table_id, user_id, party, day, minutes, status, 
     return True
 
 
-def seed_showcase(db, today):
-    """Fill the demo venues with four weeks of business, for screenshots and demos.
+def seed_demo(db, today, history_days=365):
+    """Fill the demo venues with a year of business: what `--init` builds by default.
 
-    `init_db()` is a story: nine rows, one per edge case, which is what the tests
-    and the walkthrough drive. This layer keeps those rows and adds enough density
-    that Today, the ledger, insights and the waiting list all have something to
-    show. Everything stays deterministic - no random seed - and goes through the
-    same triggers as a real booking.
+    `init_db('story')` is the minimal scripted set the tests drive: nine rows, one
+    per edge case. This layer keeps those rows and adds enough density that Today,
+    the ledger, insights and the waiting list all have something to show - and
+    enough history that the venue indexes earn their keep rather than scanning a
+    handful of rows. Everything stays deterministic - no random seed - and goes
+    through the same triggers as a real booking.
     """
     jade = [
         # minutes, table index (1-6), party, source, note
@@ -317,48 +318,62 @@ def seed_showcase(db, today):
         (1140, 5, 6, 'online', None),
         (1200, 4, 4, 'walk_in', None),
     ]
-    venues = [(1, 2, jade), (2, 5, ember)]
+    # The omakase counter: two eight-seat tables, one 120-minute sitting, dinner
+    # only, shut on Mondays. It gets a history too, otherwise insights compares two
+    # venues and says nothing about the third.
+    sora = [
+        (1080, 1, 8, 'online', None),                                 # 18:00
+        (1200, 2, 8, 'online', 'One guest is vegetarian.'),
+        (1080, 2, 8, 'phone', None),
+    ]
+    venues = [(1, 2, jade, 90), (2, 5, ember, 90), (3, 2, sora, 120)]
     now_iso = now().isoformat(timespec='minutes')
     # Which slots fill first on a busy night, so a quiet day loses the late tables
     # instead of always looking like a half-finished lunch.
-    orders = {1: [7, 5, 10, 2, 4, 8, 0, 9, 6, 3, 1], 2: [2, 0, 3, 1]}
+    orders = {1: [7, 5, 10, 2, 4, 8, 0, 9, 6, 3, 1], 2: [2, 0, 3, 1], 3: [0, 2, 1]}
     # Weekday demand (Mon=0): a full Saturday, a slow Monday, a visible weekend shape.
     curve = {0: 5, 1: 6, 2: 6, 3: 7, 4: 9, 5: 11, 6: 8}
 
     def booked_slots(rid, plan, day, offset):
+        if rid == 3 and day.weekday() == 0:
+            return []                              # Sora Dining is shut on Mondays
         base = curve[day.weekday()]
         wobble = (offset * 5) % 3 - 1          # -1 / 0 / +1, deterministic
         bump = 2 if offset % 9 == 0 else 0     # the occasional busy night
         dip = 2 if offset % 11 == 0 else 0     # and the occasional washout
-        wanted = max(3, min(len(plan), base + wobble + bump - dip))
-        if rid == 2:
-            wanted = max(2, round(wanted * len(plan) / len(jade)))
-        return orders[rid][:wanted]
+        # Demand per weekday, then spread over the plan: the counter and the grill
+        # have fewer sittings to sell than Jade, so they top out lower.
+        demand = max(3, base + wobble + bump - dip)
+        if rid != 1:
+            demand = max(1, round(demand * len(plan) / len(jade)))
+        return orders[rid][:min(len(plan), demand)]
 
-    for offset in range(1, 29):
+    for offset in range(1, history_days + 1):
         day = today - dt.timedelta(days=offset)
-        for rid, manager, plan in venues:
+        for rid, manager, plan, duration in venues:
             for index in booked_slots(rid, plan, day, offset):
                 minutes, table_index, party, source, note = plan[index]
                 user_id = 1 if index % 2 == 0 else 3
-                status = _showcase_past_status(offset, index, user_id)
-                _seed_showcase_row(db, rid, _nth_table(db, rid, table_index), user_id,
-                                   party, day, minutes, status, source, note, manager)
+                status = _demo_past_status(offset, index, user_id)
+                _seed_demo_row(db, rid, _nth_table(db, rid, table_index), user_id,
+                                   party, day, minutes, status, source, note, manager, duration=duration)
 
     for offset in range(1, 4):
         day = today + dt.timedelta(days=offset)
-        for rid, manager, plan in venues:
+        for rid, manager, plan, duration in venues:
             for index in booked_slots(rid, plan, day, offset):
                 minutes, table_index, party, source, note = plan[index]
-                _seed_showcase_row(db, rid, _nth_table(db, rid, table_index), 1 if index % 2 == 0 else 3,
+                _seed_demo_row(db, rid, _nth_table(db, rid, table_index), 1 if index % 2 == 0 else 3,
                                    party, day, minutes, 'booked', source, note, manager,
-                                   confirm=(index + offset) % 4 == 1)
+                                   duration=duration, confirm=(index + offset) % 4 == 1 and rid != 3)
 
     # Today: reconcile against the clock, so the shift opens with work in progress
     # rather than with eight rows that all claim to be resolved.
-    for rid, manager, plan in venues:
+    for rid, manager, plan, duration in venues:
+        if rid == 3 and today.weekday() == 0:
+            continue
         for index, (minutes, table_index, party, source, note) in enumerate(plan):
-            start, end = _slot_bounds(db, rid, today, minutes)
+            start, end = _slot_bounds(db, rid, today, minutes, duration)
             start_iso, end_iso = start.isoformat(timespec='minutes'), end.isoformat(timespec='minutes')
             if index == 10:
                 status, confirm = 'cancelled', False
@@ -367,24 +382,35 @@ def seed_showcase(db, today):
                 status, confirm = ('booked' if index == 3 else 'attended'), False
             else:
                 status = 'booked'
-                confirm = start_iso > now_iso and index in (1, 6)
-            _seed_showcase_row(db, rid, _nth_table(db, rid, table_index), 1 if index % 2 == 0 else 3,
-                               party, today, minutes, status, source, note, manager, confirm)
+                # Sora Dining has no manager, so nobody confirms its counter sittings.
+                confirm = start_iso > now_iso and index in (1, 6) and rid != 3
+            _seed_demo_row(db, rid, _nth_table(db, rid, table_index), 1 if index % 2 == 0 else 3,
+                               party, today, minutes, status, source, note, manager, confirm, duration)
 
-    for days, open_min, close_min, party, status, note in [
-        (2, 1140, 1230, 2, 'active', 'Any table near the window.'),
-        (3, 690, 780, 4, 'notified', 'Birthday, would love the corner table.'),
-        (5, 1080, 1170, 6, 'active', 'Large party, flexible on the time.'),
+    for rid, days, open_min, close_min, party, status, note in [
+        (1, 2, 1140, 1230, 2, 'active', 'Any table near the window.'),
+        (1, 3, 690, 780, 4, 'notified', 'Birthday, would love the corner table.'),
+        (1, 5, 1080, 1170, 6, 'active', 'Large party, flexible on the time.'),
+        (2, 4, 1080, 1200, 4, 'active', 'Grill counter if it frees up.'),
     ]:
         db.execute('INSERT INTO waitlist_requests(user_id,restaurant_id,date,from_min,to_min,party_size,note,status,created_at) '
-                   'VALUES(?,1,?,?,?,?,?,?,?)',
-                   (1, (today + dt.timedelta(days=days)).isoformat(), open_min, close_min, party, note, status, now_iso))
+                   'VALUES(?,?,?,?,?,?,?,?,?)',
+                   (1, rid, (today + dt.timedelta(days=days)).isoformat(), open_min, close_min, party, note, status, now_iso))
 
     for uid in (1, 3):
         refresh_risk(db, uid)
 
 
-def init_db(showcase=False):
+def init_db(profile='demo'):
+    """Build the database.
+
+    `demo` is what `--init` gives you: three venues with their own configuration,
+    a year of trade, the edge cases the walkthrough needs, and two sold-out
+    sessions. `story` keeps only the scripted rows - nine bookings, one per case -
+    which is what the test suite and a line-by-line code walkthrough drive.
+    """
+    if profile not in ('demo', 'story'):
+        raise ValueError('Unknown seed profile: ' + str(profile))
     db = connect()
     try:
         db.execute('PRAGMA journal_mode=WAL')
@@ -493,8 +519,8 @@ def init_db(showcase=False):
         db.execute('INSERT INTO waitlist_requests(user_id,restaurant_id,date,from_min,to_min,party_size,note,status,created_at) VALUES(3,3,?,?,?,?,?,?,?)',
                    (sora_day.isoformat(), 1080, 1350, 2, 'Anything that opens up — we are flexible.', 'notified',
                     now().isoformat(timespec='minutes')))
-        if showcase:
-            seed_showcase(db, today)
+        if profile == 'demo':
+            seed_demo(db, today)
         refresh_risk(db, 1)
         db.commit()
         # Give the planner real statistics instead of its built-in guesses; on a
@@ -1349,8 +1375,8 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--init', action='store_true')
-    parser.add_argument('--profile', choices=('demo', 'showcase', 'large'), default='demo',
-                        help='demo = nine scripted rows; showcase = four weeks of dense demo data; large = synthetic scale test')
+    parser.add_argument('--profile', choices=('demo', 'story', 'large'), default='demo',
+                        help='demo = a year of demo data (default); story = nine scripted rows for a walkthrough; large = synthetic scale test')
     parser.add_argument('--venues', type=int, default=12, help='large profile: number of restaurants')
     parser.add_argument('--customers', type=int, default=500, help='large profile: number of customers')
     parser.add_argument('--days', type=int, default=730, help='large profile: days of history')
@@ -1362,10 +1388,10 @@ if __name__ == '__main__':
             raise SystemExit('Database exists; move it before reinitializing.')
         if args.profile == 'demo':
             init_db()
-            print('Demo database initialized.')
-        elif args.profile == 'showcase':
-            init_db(showcase=True)
-            print('Showcase database initialized (four weeks of demo bookings).')
+            print('Demo database initialized (three venues, a year of bookings).')
+        elif args.profile == 'story':
+            init_db('story')
+            print('Story database initialized (nine scripted rows, one per edge case).')
         else:
             counts = init_large(args.venues, args.customers, args.days, args.bookings)
             print('Large profile initialized: ' + ', '.join(f'{name}={value}' for name, value in counts.items()))

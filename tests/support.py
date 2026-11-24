@@ -65,7 +65,9 @@ class ApiCase(unittest.TestCase):
         app.SESSIONS.clear()
         self._own_tables = 0
         self.set_clock(12, 40)
-        app.init_db()
+        # The scripted profile: one row per edge case, and a floor quiet enough for
+        # a test to stage its own scenario. See tests/test_seed.py for the dense one.
+        app.init_db('story')
 
     def set_clock(self, hour, minute=0):
         """Pin the application clock so time-window rules are testable."""
