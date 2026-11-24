@@ -205,7 +205,45 @@ async function inPlaceChecks(failures) {
     }
   }
 
-  /* 5. Diner search: typing must not wipe the cards that are already there. */
+  /* 5. A date can move without the booking panel being rebuilt: the closed-day
+     panel offers "try another date" chips, and the picker that shows the date has
+     to follow them instead of keeping the day the guest just left. */
+  {
+    const customer = await login('customer@demo.test');
+    const sandbox = buildRuntime();
+    const document = sandbox.document;
+    const stamp = (date) => date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0')
+      + '-' + String(date.getDate()).padStart(2, '0');
+    const monday = new Date();
+    monday.setDate(monday.getDate() + 1);
+    while (monday.getDay() !== 1) monday.setDate(monday.getDate() + 1);   // Sora is closed on Mondays
+    const closedDay = stamp(monday);
+    sandbox.location._h = '#/venue/3?date=' + closedDay;
+    sandbox.window.TW.state.user = customer;
+    await sandbox.window.TW.render();
+    const view = document.getElementById('view');
+    /* Re-read the field every time: the panel may have been rebuilt, and an id
+       lookup then resolves to a new input. */
+    const fieldValue = () => {
+      const node = document.getElementById('venue-date');
+      return node ? node.value : null;
+    };
+    const otherDates = () => collect(view, (node) => node.getAttribute && node.getAttribute('aria-label') === 'Try another date')[0];
+    await settle(() => Boolean(otherDates()));
+    if (!otherDates()) {
+      failures.push('venue: a closed day offered no other dates to try');
+    } else {
+      const before = fieldValue();
+      const chip = otherDates().children[0];
+      const label = (chip.textContent || '').trim();
+      chip.dispatch('click');
+      const moved = await settle(() => fieldValue() !== before);
+      if (moved) console.log('ok   venue/trying another date moves the date field (' + before + ' -> ' + fieldValue() + ')');
+      else failures.push('venue: trying "' + label + '" left the date field on ' + fieldValue());
+    }
+  }
+
+  /* 6. Diner search: typing must not wipe the cards that are already there. */
   {
     const customer = await login('customer@demo.test');
     const sandbox = buildRuntime();

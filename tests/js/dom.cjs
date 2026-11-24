@@ -88,6 +88,9 @@ class Element {
 
   setAttribute(name, value) {
     this.attributes[name] = String(value);
+    /* A browser shows the value attribute as the field's starting value; the UI
+       reads `input.value`, so mirror it here or every field would read empty. */
+    if (name === 'value') this.value = String(value);
     if (name === 'class') this.className = String(value);
     if (name === 'id') {
       this.id = String(value);

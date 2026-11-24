@@ -756,6 +756,10 @@
       }
 
       function paintSlots() {
+        /* The date can move without this panel being rebuilt: the "try another
+           date" chips, and a nearby time on another day, both write state.date and
+           only repaint. Keep the picker on the day the guest is looking at. */
+        dateInput.value = state.date;
         const last = lastSitting();
         hint.textContent = last ? (state.date === todayIso() ? 'Last sitting today: ' : 'Last sitting: ') + last : '';
         hint.hidden = !hint.textContent;
