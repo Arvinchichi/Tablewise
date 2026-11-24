@@ -60,9 +60,9 @@ Jade 由两位经理共管，Ember 一位经理，Sora 暂无经理。除了上�
 ## 文件结构
 
 - `app.py`：WSGI HTTP/API、认证、角色权限、业务事务、时间轴/待办/洞察计算与演示数据。
-- `schema.sql`：关系模式、约束、索引、容量与重叠触发器（含 UPDATE）、**营业时段触发器**（按餐厅时区换算本地星期与分钟）、营业时段/坐席时长与候补表。
+- `schema.sql`：关系模式、约束、索引、**容量/重叠/营业时段/坐席时长/门店归属五类触发器**（各自都有 UPDATE 版本，共十条）、营业时段/坐席时长与候补表。
 - `static/`：`index.html` 外壳 + `core.js`（请求/路由/反馈/覆盖层/英文日期时间选择器）+ `manager.js` + `customer.js` + `base.css`/`manager.css`/`customer.css`，无外部资源。
-- `tests/`：64 项测试，按角色拆成 `test_booking`、`test_permissions`、`test_manager`、`test_settings`、`test_customer`、`test_http`；`test_ui.py` 用 `tests/js/` 里的最小 DOM 把每个视图渲染一遍，检查坐标轴、饼图、时段列表，并断言「筛选/换时长时页面不得被清空重建」（未安装 Node 时自动跳过，应用本身不依赖 Node）。
+- `tests/`：80 项测试，按角色拆成 `test_booking`、`test_permissions`、`test_manager`、`test_settings`、`test_customer`、`test_http`，外加 `test_seed`（锁住两个数据档的形状：量、客流曲线、Sora 周一休市、两个满位场次）；`test_ui.py` 用 `tests/js/` 里的最小 DOM 把每个视图渲染一遍，检查坐标轴、饼图、时段列表，并断言「筛选/换时长时页面不得被清空重建」「换日期后日期输入框跟着走」（未安装 Node 时自动跳过，应用本身不依赖 Node）。
 - `benchmark.py`：确定性模拟数据生成与查询效率评测；不修改应用数据库。
 - `seed_bulk.py`：`--profile large` 的确定性大数据生成器（固定种子 42，遵守全部触发器）。
 - `bench_db.py`：走真实请求路径（`dispatch`）的性能评测，输出 JSON 供前后对比；`docs/bench/` 保留每次优化的实测结果。

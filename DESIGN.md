@@ -40,7 +40,7 @@ erDiagram
 
 预约写入先执行 `BEGIN IMMEDIATE` 获取 SQLite 写事务，再在应用层检查容量与重叠，最后由数据库触发器兜底。SQLite 串行化写者，其他写者等待最多 15 秒。区间使用 `[start_at,end_at)`，因此前一预约结束时可以立刻开始下一预约。状态取消释放桌位；已完成历史保留占用。
 
-触发器有六个：插入时的容量、重叠、**营业时段**；以及 **UPDATE 时**的容量、重叠、营业时段。后者是改期功能的前提——只拦截 INSERT 的话，`UPDATE start_at` 会绕过全部约束。营业时段触发器不依赖应用层参数：它用 `strftime` 按 `restaurants.utc_offset_min` 把 `NEW.start_at` / `NEW.end_at` 换算成本地星期与分钟，要求整段落在同一本地日的某个 `service_periods` 内，因此种子脚本、导入脚本或手工 SQL 都绕不过。改期在一个 `BEGIN IMMEDIATE` 事务里完成；失败回滚，不会留下半改状态。改期还会清空 `confirmed_at`：顾客确认的是那个时间，不是那张桌子。
+触发器有十条，是五类约束各自的「插入 + 更新」一对：**容量**、**重叠**、**营业时段**、**坐席时长**、**门店归属**。成对出现是改期功能的前提——只拦截 INSERT 的话，`UPDATE start_at` 会绕过全部约束。营业时段触发器不依赖应用层参数：它用 `strftime` 按 `restaurants.utc_offset_min` 把 `NEW.start_at` / `NEW.end_at` 换算成本地星期与分钟，要求整段落在同一本地日的某个 `service_periods` 内；坐席时长触发器拿 `duration_min` 生成列去比 `venue_durations`；门店归属触发器保证 `reservations.restaurant_id` 与餐桌一致。这些规则都在库里，因此种子脚本、导入脚本或手工 SQL 都绕不过。改期在一个 `BEGIN IMMEDIATE` 事务里完成；失败回滚，不会留下半改状态。改期还会清空 `confirmed_at`：顾客确认的是那个时间，不是那张桌子。
 
 出席状态的更新、attendance 记录、风险缓存刷新在一个事务中执行。允许取消开始前的预约；到店只能在开始后记录；爽约只能在结束后记录。经理只能操作自己所属餐厅的预约与餐桌；同店多名经理共享同一权限。顾客只能读取自己的预约。
 
