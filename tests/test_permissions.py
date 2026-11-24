@@ -38,20 +38,19 @@ class PermissionTests(ApiCase):
 
     def test_guest_history_never_crosses_venues(self):
         """A diner's record at one restaurant must not be inferable from another venue's ledger."""
-        # Alex Chen no-shows twice at Ember Kitchen; Jade & Juniper's manager must not see it.
-        for days in (5, 6):
-            start = local_iso(20, 0, days, restaurant=2)
-            end = local_iso(21, 30, days, restaurant=2)
-            rid = self.insert("INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status) "
-                    "VALUES(1,7,(SELECT restaurant_id FROM dining_tables WHERE id=7),?,?,2,'booked')", (start, end))
-            self.insert("INSERT INTO attendance_records VALUES(?, 'no_show', 5, ?)", (rid, start))
-            self.insert("UPDATE reservations SET status='no_show' WHERE id=?", (rid,))
-        at_home = [r for r in self.call('reservations', user=self.manager)['reservations'] if r['guest']['name'] == 'Alex Chen']
+        # Ada visits both venues: one no-show at Jade & Juniper, two at Ember Kitchen.
+        guest = self.own_customer('Ada Cross', outcomes=('no_show',), restaurant=1)
+        ember_table = self.own_table(capacity=4, restaurant=2)
+        self.record_outcome(guest['id'], ember_table, days=-6, outcome='no_show', restaurant=2)
+        self.record_outcome(guest['id'], ember_table, days=-5, outcome='no_show', restaurant=2)
+        self.refresh_risk(guest['id'])
+        at_home = [r for r in self.call('reservations', {'limit': 500}, self.manager, method='GET')['reservations']
+                   if r['guest']['name'] == 'Ada Cross']
         self.assertTrue(at_home)
-        for row in at_home:
-            self.assertEqual(row['guest']['samples'], 4, 'samples must count this venue only')
-            self.assertEqual(row['guest']['no_shows'], 2)
-        elsewhere = [r for r in self.call('reservations', user=self.other_manager)['reservations'] if r['guest']['name'] == 'Alex Chen']
+        self.assertEqual({(r['guest']['samples'], r['guest']['no_shows']) for r in at_home}, {(1, 1)},
+                         'samples must count this venue only')
+        elsewhere = [r for r in self.call('reservations', {'limit': 500}, self.other_manager, method='GET')['reservations']
+                     if r['guest']['name'] == 'Ada Cross']
         self.assertTrue(elsewhere)
         self.assertEqual({(r['guest']['samples'], r['guest']['no_shows']) for r in elsewhere}, {(2, 2)})
 

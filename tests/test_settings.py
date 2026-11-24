@@ -26,13 +26,13 @@ class ServiceHourTests(ApiCase):
 
     def test_hours_cannot_be_shortened_out_from_under_a_booking(self):
         day = dt.date.fromisoformat(local_iso(12, 0, 1)[:10])
-        self.book(table=2, hour=12, days=1, duration=60)
+        self.book(table=self.own_table('T90'), hour=12, days=1, duration=60)
         lunch = [p for p in self.periods(day.weekday()) if p['label'] == 'Lunch'][0]
         self.expect(409, self.call, 'service-periods/%d' % lunch['id'], {'close_min': 700}, method='PATCH', user=self.manager)
 
     def test_a_whole_day_cannot_be_closed_out_from_under_a_booking(self):
         day = dt.date.fromisoformat(local_iso(19, 0, 2)[:10])
-        self.book(table=4, hour=19, days=2, duration=90)
+        self.book(table=self.own_table('T90'), hour=19, days=2, duration=90)
         dinner = [p for p in self.periods(day.weekday()) if p['label'] == 'Dinner'][0]
         self.expect(409, self.call, 'service-periods/%d' % dinner['id'], method='DELETE', user=self.manager)
 

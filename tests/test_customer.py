@@ -33,17 +33,27 @@ class CustomerTests(ApiCase):
         self.assertTrue(all(r['next_slot'] is None and r['next_label'] is None for r in big))
 
     def test_own_records_match_my_history(self):
-        records = self.call('me/records', method='GET')
-        self.assertEqual((records['completed'], records['no_shows'], records['flagged']), (4, 2, True))
-        self.assertEqual(len(records['history']), 4)
-        self.assertEqual(records['rule']['min_samples'], 3)
-        empty = self.call('me/records', user=self.other_customer, method='GET')
-        self.assertEqual((empty['completed'], empty['flagged']), (0, False))
+        # A diner with exactly three visits, so the rule is the only thing deciding.
+        guest = self.own_customer('Nia History', outcomes=('attended', 'attended', 'no_show'))
+        records = self.call('me/records', user=guest, method='GET')
+        self.assertEqual((records['completed'], records['no_shows'], records['flagged']), (3, 1, True),
+                         'one no-show in three visits is over the rule')
+        self.assertEqual(len(records['history']), 3)
+        self.assertEqual({row['status'] for row in records['history']}, {'attended', 'no_show'})
+        self.assertEqual(records['rule']['min_samples'], app.NO_SHOW_MIN_SAMPLES)
+        empty = self.call('me/records', user=self.own_customer('Rae Empty'), method='GET')
+        self.assertEqual((empty['completed'], empty['flagged'], empty['venues'], empty['history']),
+                         (0, False, [], []), 'a guest with no visits has nothing to quote')
 
     def test_records_are_broken_down_the_same_way_a_manager_sees_them(self):
-        records = self.call('me/records', method='GET')
+        guest = self.own_customer('Nia Ledger', outcomes=('attended', 'no_show', 'attended'))
+        records = self.call('me/records', user=guest, method='GET')
         self.assertEqual([(v['name'], v['completed'], v['no_shows']) for v in records['venues']],
-                         [('Jade & Juniper', 4, 2)])
+                         [('Jade & Juniper', 3, 1)])
+        ledger = self.call('reservations', {'limit': 500}, self.manager, method='GET')['reservations']
+        quoted = {(row['guest']['samples'], row['guest']['no_shows'])
+                  for row in ledger if row['guest']['name'] == 'Nia Ledger'}
+        self.assertEqual(quoted, {(3, 1)}, 'the venue must quote the same window the diner is shown')
 
     def test_slots_can_be_limited_and_filtered_by_service(self):
         day = local_iso(18, 0, 3)[:10]
@@ -102,26 +112,31 @@ class CustomerTests(ApiCase):
         self.assertEqual(row['restaurant_id'], 1)
 
     def test_my_bookings_filter_by_date_and_restaurant(self):
+        # A guest nothing else touches, so every total below is this test's own.
+        guest = self.own_customer('Nia Fresh')
+        table = self.own_table('T90')
         today = local_iso(12, 0, 0)[:10]
         tomorrow = local_iso(12, 0, 1)[:10]
-        today_rows = self.call('reservations', {'date': today}, method='GET')
-        self.assertEqual(today_rows['total'], 1)
+        tonight = self.book(table=table, hour=19, days=0, duration=90, user=guest)
+        tomorrow_night = self.book(table=table, hour=19, days=1, duration=90, user=guest)
+        today_rows = self.call('reservations', {'date': today}, user=guest, method='GET')
+        self.assertEqual([row['id'] for row in today_rows['reservations']], [tonight])
         self.assertEqual(today_rows['reservations'][0]['restaurant'], 'Jade & Juniper')
-        tomorrow_rows = self.call('reservations', {'date': tomorrow}, method='GET')
-        self.assertEqual(tomorrow_rows['total'], 1)
+        tomorrow_rows = self.call('reservations', {'date': tomorrow}, user=guest, method='GET')
+        self.assertEqual([row['id'] for row in tomorrow_rows['reservations']], [tomorrow_night])
         self.assertTrue(all(app.to_local(row['start_at'], 480).date().isoformat() == tomorrow
                             for row in tomorrow_rows['reservations']),
                         'the date filter must use the venue clock')
-        jade = self.call('reservations', {'q': 'jade'}, method='GET')
-        self.assertEqual(jade['total'], 7)
+        jade = self.call('reservations', {'q': 'jade'}, user=guest, method='GET')
+        self.assertEqual(jade['total'], 2)
         self.assertEqual({row['restaurant'] for row in jade['reservations']}, {'Jade & Juniper'})
-        self.assertEqual(self.call('reservations', {'q': 'central'}, method='GET')['total'], 7,
+        self.assertEqual(self.call('reservations', {'q': 'central'}, user=guest, method='GET')['total'], 2,
                          'search covers the area as well as the name')
-        self.assertEqual(self.call('reservations', {'q': 'ember'}, method='GET')['total'], 0,
-                         'another customer\u2019s booking must not leak into the search')
-        combo = self.call('reservations', {'date': tomorrow, 'q': 'jade'}, method='GET')
+        self.assertEqual(self.call('reservations', {'q': 'ember'}, user=guest, method='GET')['total'], 0,
+                         'another restaurant must not leak into the search')
+        combo = self.call('reservations', {'date': tomorrow, 'q': 'jade'}, user=guest, method='GET')
         self.assertEqual(combo['total'], 1)
-        self.expect(400, self.call, 'reservations', {'date': 'not-a-date'}, method='GET')
+        self.expect(400, self.call, 'reservations', {'date': 'not-a-date'}, user=guest, method='GET')
 
     def test_diner_cannot_open_the_manager_workspace(self):
         for path in ('dashboard', 'actions', 'timeline', 'waitlist'):

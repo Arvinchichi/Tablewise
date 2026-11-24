@@ -63,6 +63,7 @@ class ApiCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         app.DB = str(Path(self._tmp.name) / 'test.db')
         app.SESSIONS.clear()
+        self._own_tables = 0
         self.set_clock(12, 40)
         app.init_db()
 
@@ -104,6 +105,58 @@ class ApiCase(unittest.TestCase):
         db = app.connect()
         try:
             return db.execute(sql, args).fetchone()[0]
+        finally:
+            db.close()
+
+    def own_table(self, label=None, capacity=6, restaurant=1):
+        """A table the demo data does not use, so a test can stage its own floor.
+
+        The seed already books the real floor; a test that needs "a free table at
+        19:00" only had one because the demo data was small. Creating the table
+        makes the condition explicit, and keeps the test independent of how much
+        data `--init` writes.
+        """
+        if label is None:
+            label = 'T%02d' % (90 + self._own_tables)
+        self._own_tables += 1
+        manager = self.manager if restaurant == 1 else self.other_manager
+        self.call('tables', {'label': label, 'capacity': capacity}, method='POST', user=manager)
+        return self.scalar('SELECT id FROM dining_tables WHERE restaurant_id=? AND label=?', (restaurant, label))
+
+    def own_customer(self, name='Nia Fresh', outcomes=(), restaurant=1, table=None, hour=12):
+        """A diner no other test row touches, plus the completed visits you ask for.
+
+        `outcomes` is the history the test wants to reason about, newest last; the
+        risk profile is refreshed from it exactly like the application does, so
+        "flagged after three visits" is the rule's answer rather than the seed's.
+        """
+        email = name.lower().replace(' ', '.') + '@test.local'
+        user_id = self.insert('INSERT INTO users(email,name,password,role) VALUES(?,?,?,?)',
+                              (email, name, app.password('Demo12345!'), 'customer'))
+        visited = table
+        for index, outcome in enumerate(outcomes):
+            if visited is None:
+                visited = self.own_table(capacity=4, restaurant=restaurant)
+            self.record_outcome(user_id, visited, days=-(index + 1), outcome=outcome,
+                                hour=hour, restaurant=restaurant)
+        self.refresh_risk(user_id)
+        return {'id': user_id, 'role': 'customer', 'restaurant_id': None}
+
+    def record_outcome(self, user_id, table, days, outcome, hour=12, duration=60, restaurant=1):
+        """A finished visit: the reservation and the attendance row that resolves it."""
+        start = local_iso(hour, 0, days, restaurant=restaurant)
+        end = (dt.datetime.fromisoformat(start) + dt.timedelta(minutes=duration)).isoformat(timespec='minutes')
+        booking = self.insert("INSERT INTO reservations(user_id,table_id,restaurant_id,start_at,end_at,party_size,status,source) "
+                              "VALUES(?,?,(SELECT restaurant_id FROM dining_tables WHERE id=?),?,?,2,?,'online')",
+                              (user_id, table, table, start, end, outcome))
+        self.insert('INSERT INTO attendance_records(reservation_id,outcome,recorded_by,recorded_at) VALUES(?,?,2,?)',
+                    (booking, outcome, self.minutes_ago(0)))
+        return booking
+
+    def refresh_risk(self, user_id):
+        db = app.connect()
+        try:
+            app.refresh_risk(db, user_id)
         finally:
             db.close()
 
