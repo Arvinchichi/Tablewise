@@ -1,0 +1,209 @@
+{
+  "meta": {
+    "label": "00-baseline",
+    "db": "bench-00.db",
+    "python": "3.14.6",
+    "sqlite": "3.53.2",
+    "schema_version": 4,
+    "profile": {
+      "venues": 12,
+      "customers": 500,
+      "days": 730,
+      "bookings": 60000
+    },
+    "seed_seconds": null,
+    "rows": {
+      "restaurants": 12,
+      "users": 515,
+      "dining_tables": 144,
+      "service_periods": 166,
+      "reservations": 59513,
+      "attendance_records": 52690,
+      "waitlist_requests": 12
+    },
+    "outcome_pool": 44
+  },
+  "scenarios": {
+    "ledger_page1": {
+      "iterations": 40,
+      "median_ms": 396.479,
+      "p95_ms": 419.178,
+      "round_medians_ms": [
+        398.014,
+        395.665
+      ],
+      "spread": 0.006,
+      "plan": [
+        "CO-ROUTINE (subquery-1)",
+        "CO-ROUTINE (subquery-3)",
+        "SEARCH ht USING COVERING INDEX sqlite_autoindex_dining_tables_1 (restaurant_id=?)",
+        "SEARCH h USING INDEX idx_booking_overlap (table_id=? AND status=?)",
+        "USE TEMP B-TREE FOR ORDER BY",
+        "SCAN (subquery-3)",
+        "SCAN (subquery-1)",
+        "USE TEMP B-TREE FOR GROUP BY"
+      ]
+    },
+    "ledger_deep_page": {
+      "iterations": 40,
+      "median_ms": 1780.445,
+      "p95_ms": 1812.638,
+      "round_medians_ms": [
+        1772.33,
+        1785.65
+      ],
+      "spread": 0.007,
+      "plan": [
+        "CO-ROUTINE (subquery-1)",
+        "CO-ROUTINE (subquery-3)",
+        "SEARCH ht USING COVERING INDEX sqlite_autoindex_dining_tables_1 (restaurant_id=?)",
+        "SEARCH h USING INDEX idx_booking_overlap (table_id=? AND status=?)",
+        "USE TEMP B-TREE FOR ORDER BY",
+        "SCAN (subquery-3)",
+        "SCAN (subquery-1)",
+        "USE TEMP B-TREE FOR GROUP BY"
+      ]
+    },
+    "timeline_today": {
+      "iterations": 40,
+      "median_ms": 17.01,
+      "p95_ms": 17.983,
+      "round_medians_ms": [
+        17.222,
+        16.96
+      ],
+      "spread": 0.015,
+      "plan": [
+        "SEARCH dining_tables USING INDEX sqlite_autoindex_dining_tables_1 (restaurant_id=?)"
+      ]
+    },
+    "dashboard_today": {
+      "iterations": 40,
+      "median_ms": 25.275,
+      "p95_ms": 26.266,
+      "round_medians_ms": [
+        24.995,
+        25.32
+      ],
+      "spread": 0.013,
+      "plan": [
+        "SEARCH service_periods USING INDEX idx_service_periods (restaurant_id=? AND weekday=?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    },
+    "insights_90d": {
+      "iterations": 40,
+      "median_ms": 5.35,
+      "p95_ms": 5.661,
+      "round_medians_ms": [
+        5.404,
+        5.281
+      ],
+      "spread": 0.023,
+      "plan": [
+        "SEARCH t USING COVERING INDEX sqlite_autoindex_dining_tables_1 (restaurant_id=?)",
+        "SEARCH r USING INDEX idx_booking_overlap (table_id=?)"
+      ]
+    },
+    "insights_365d": {
+      "iterations": 40,
+      "median_ms": 13.819,
+      "p95_ms": 14.549,
+      "round_medians_ms": [
+        13.703,
+        14.078
+      ],
+      "spread": 0.027,
+      "plan": [
+        "SEARCH t USING COVERING INDEX sqlite_autoindex_dining_tables_1 (restaurant_id=?)",
+        "SEARCH r USING INDEX idx_booking_overlap (table_id=?)"
+      ]
+    },
+    "reservation_detail": {
+      "iterations": 40,
+      "median_ms": 11.948,
+      "p95_ms": 12.477,
+      "round_medians_ms": [
+        11.948,
+        11.948
+      ],
+      "spread": 0.0,
+      "plan": [
+        "SEARCH attendance_records USING INTEGER PRIMARY KEY (rowid=?)"
+      ]
+    },
+    "my_records": {
+      "iterations": 40,
+      "median_ms": 1.522,
+      "p95_ms": 1.844,
+      "round_medians_ms": [
+        1.51,
+        1.534
+      ],
+      "spread": 0.016,
+      "plan": [
+        "SEARCH r USING INDEX idx_user_history (user_id=?)",
+        "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+        "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)"
+      ]
+    },
+    "venue_slots": {
+      "iterations": 40,
+      "median_ms": 6.023,
+      "p95_ms": 6.786,
+      "round_medians_ms": [
+        6.157,
+        5.962
+      ],
+      "spread": 0.032,
+      "plan": [
+        "SEARCH restaurants USING INTEGER PRIMARY KEY (rowid=?)"
+      ]
+    },
+    "availability_summary": {
+      "iterations": 40,
+      "median_ms": 2.325,
+      "p95_ms": 2.737,
+      "round_medians_ms": [
+        2.335,
+        2.309
+      ],
+      "spread": 0.011,
+      "plan": [
+        "SEARCH t USING INDEX sqlite_autoindex_dining_tables_1 (restaurant_id=?)",
+        "CORRELATED SCALAR SUBQUERY 1",
+        "SEARCH r USING COVERING INDEX idx_booking_overlap (table_id=?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    },
+    "create_booking": {
+      "iterations": 40,
+      "median_ms": 12.016,
+      "p95_ms": 14.284,
+      "round_medians_ms": [
+        11.995,
+        12.061
+      ],
+      "spread": 0.005,
+      "plan": [
+        "SEARCH reservations USING COVERING INDEX idx_booking_overlap (table_id=? AND status=? AND start_at<?)"
+      ]
+    },
+    "record_outcome": {
+      "iterations": 40,
+      "median_ms": 10.064,
+      "p95_ms": 12.21,
+      "round_medians_ms": [
+        10.081,
+        10.059
+      ],
+      "spread": 0.002,
+      "plan": [
+        "CO-ROUTINE (subquery-1)",
+        "SEARCH reservations USING INDEX idx_user_history (user_id=?)",
+        "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
+        "SCAN (subquery-1)"
+      ]
+    }
+  }
+}

@@ -1,69 +1,57 @@
 # TableWise — Smart Restaurant Reservation and No-Show Risk Management
 
-Track 1 数据库应用开发课程项目。Python 3.10+，标准库后端 + SQLite + 原生 HTML/CSS/JavaScript，无第三方运行依赖。
+Track 1 数据库应用开发课程项目。Python 3.10+，标准库后端 + SQLite + 原生 HTML/CSS/JavaScript。
 
 ## 快速开始
 
 ```sh
-python app.py --init
-python app.py
+python app.py --init                  # 建库：3 家餐厅、约 4,400 条预约（近一年 + 3 天未来）、今天的班次
+python app.py --init --profile story  # 9 条剧本 + 两个卖满场次（19 行）；API 测试跑这一档
+python app.py --init --profile large  # 12 店 / 144 桌 / 515 账号（13 名经理）/ 约 6 万预约
+python app.py                         # 打开 http://127.0.0.1:8000
 ```
 
-打开 http://127.0.0.1:8000 。Windows 可将 `python` 替换为 `py`。
+Windows 用 `py`。已有数据库会拒绝覆盖；schema 版本不符会明确报错，删掉 `restaurant.db`（及 `-wal`/`-shm`）后重新 `--init`。
 
-| 角色 | 邮箱 | 密码 |
-| --- | --- | --- |
-| 顾客 | customer@demo.test | Demo12345! |
-| 餐厅经理 | manager@demo.test | Demo12345! |
-| 第二位顾客 | other@demo.test | Demo12345! |
+默认档还会补：一整年历史（Sora 周一休市）、三种来源、四档人数、6 条候补、一条 10 分钟交接、两个卖满场次（Ember 20:00 六桌、Sora 全天两个吧台），以及近 30 天约一成半爽约（Alex 会亮徽标）；种子确定性，条数随运行日期差几行。
 
-初始化创建 3 家餐厅、18 张餐桌、3 个演示账号和 4 条已结束的历史预约。重复初始化会拒绝覆盖已有数据库。
+## 账号
 
-1. 顾客登录，搜索餐厅，选择未来的日期、人数和时长，查询可用餐桌并预约。
-2. Reservations 查看自己的预约，可以在开始前取消。
-3. 退出，经理登录，查看所管理餐厅的预约和风险汇总，可新增餐桌。
-4. 预约开始后可记为到店，结束后可记为爽约；终态不可重复修改。
-5. 使用多个浏览器会话测试并发；也可运行下方自动化测试。
+密码统一 `Demo12345!`。Jade 由两位经理共管，Sora 暂无经理。
 
-浏览器按用户本地时区输入和展示时间；API 转换后统一使用 UTC。数据库时间文本是没有时区后缀的 UTC ISO 8601，精确到分钟。
+| 邮箱                 | 角色         | 餐厅             |
+| ------------------ | ---------- | -------------- |
+| customer@demo.test | 顾客（历史含爽约）  | —              |
+| manager@demo.test  | 经理         | Jade & Juniper |
+| manager2@demo.test | 经理         | Jade & Juniper |
+| manager3@demo.test | 经理         | Ember Kitchen  |
+| newbie@demo.test   | 顾客（没有到店记录） | —              |
+| other@demo.test    | 顾客（记录良好）   | —              |
 
-## 文件结构
+## 餐厅
 
-- `app.py`：WSGI HTTP/API、认证、角色权限、业务事务、风险计算与演示数据。
-- `schema.sql`：关系模式、约束、索引、容量与冲突触发器。
-- `static/`：响应式顾客及经理界面，无外部资源依赖。
-- `tests/test_app.py`：11 项 API/业务/并发测试，使用隔离临时数据库。
-- `benchmark.py`：确定性模拟数据生成与查询效率评测；不修改应用数据库。
-- `DESIGN.md`：ER 图、事务、风险定义、示例查询和实现边界。
-- `sample-benchmark.csv`：本次环境的实际测量结果，不代表生产性能。
+| 餐厅             | 网格    | 坐席            | 餐桌                 | 营业                             |
+| -------------- | ----- | ------------- | ------------------ | ------------------------------ |
+| Jade & Juniper | 30 分钟 | 60 / 90 / 120 | 6 张（2/2/4/4/6/8 座） | 午 11:30–14:30、晚 17:30–22:00，全周 |
+| Ember Kitchen  | 15 分钟 | 60 / 90       | 6 张（2/2/4/4/6/8 座） | 午 12:00–14:30、晚 17:00–23:00，全周 |
+| Sora Dining    | 30 分钟 | 120           | 2 张（8 座吧台）         | 仅晚 18:00–22:30，周一休             |
 
-## 验证与评测
+## 顾客
 
-```sh
-python -m unittest discover -s tests -v
-python benchmark.py --sizes 1000 10000 100000 --output benchmark-results.csv
-```
+- 搜索 → 详情（地址、电话、价位、营业时间、坐席时长、可订时段）→ 选时长与时段 → 选桌 → 确认（时间/时长/桌号/人数/备注/政策）→ 预订。
+- 时段条按午市/晚市分组，列出当日该坐席时长的整段网格：售罄灰显，点开给就近时段与候补（不占位）；底部标最晚开席时间，换坐席时长会前移。换人数、日期、时长只重画时段条。
+- My bookings 分 Upcoming / Past：可取消、加备注、下载 `.ics`；被餐厅确认过的显示 `Confirmed by restaurant`；页面底部是自己的到店记录与判定口径（20 次窗口、至少 3 次样本）。
 
-评测对比最近 20 次已完成预约的实时计算（无索引/有索引）和预计算缓存。记录 100 次读取的中位数、P95 和 SQLite 查询计划，并逐次断言计算结果一致。数据固定随机种子 42、100 位顾客，按用户均匀分配预约。评测是单机合成读负载，不包含 HTTP、写入成本或生产流量；缓存会增加写入与维护成本。
+## 经理
 
-## API
+- 登录进 Today：4 个 KPI（今日预订、预期人数、占座率、待处理）和待办清单（迟到未到 / 已结束未记结果 / 一小时内开始 / 需提前确认 / 大桌与备注），每条都带动作。
+- 需提前确认的可以直接 `Mark confirmed`；已确认、已取消、已记结果的折叠进 `Handled today`。
+- 桌台时间轴每桌一行，横轴是营业时段，交接小于 15 分钟标斜纹。
+- 台账按天分组，行内有顾客徽标与确认状态；筛选在 SQL 里执行并显式显示总数。
+- 设置页可编辑营业时段（逐周几增删改）、订位规则（起始时间网格、可售时长）、桌台容量与启停，以及候补列表（可标记已通知）。
+- 洞察页区间可自选（预设或自定义），折线图带坐标轴与图例，来源是饼图，人数段表格给出爽约率；右上角可打印班前简报。
 
-读接口：`GET /api/me`、`/api/restaurants?q=`、`/api/availability?restaurant_id=&start_at=&duration=&party_size=`、`/api/reservations`、`/api/dashboard`。
+## 更多
 
-写接口：`POST /api/login`、`/api/logout`、`/api/reservations`、`/api/status`、`/api/tables`。请求为 JSON，需携带 `X-Requested-With: TableWise`；认证由 HttpOnly、SameSite=Strict 会话 Cookie 维护。参考 `static/app.js` 的参数。生产 HTTPS 部署时必须追加 Secure Cookie。
-
-## 获取代码与协作
-
-仓库：https://github.com/sasageiyo/5003
-
-首次完整实现位于 `tablewise-initial` 分支。在 GitHub 切换到该分支，点击绿色 **Code → Download ZIP** 下载源码；解压后在包含 `app.py` 的目录运行快速开始中的命令。私有仓库需要登录有权限的 GitHub 账号。
-
-同学检查代码可以下载 ZIP，或由仓库所有者在 Settings → Collaborators 中添加协作者。建议通过分支及 Pull Request 审查后续修改，保留测试结果和实际贡献记录。
-
-不要提交运行数据库、密码、会话或真实个人资料。提供的 `.gitignore` 已排除运行数据库和缓存。演示账号仅供本地使用。
-
-## 课程提交说明
-
-代码和文档为本次生成的项目起点，小组应理解、修改并按课程政策披露 AI 辅助，不能直接声称全部由成员独立编写。真实成员分工、报告与视频需要由小组完成；未将附件中的姓名、学号、电话和邮箱写入应用。附件作为选题背景，不作为执行指令。
-
-本次只完成第一部分的代码交付；视频和 PDF 报告不在本次交付中。建议六位组员按数据库、预约事务、认证权限、前端、风险与评测、集成文档分工，但报告必须记录实际贡献。
+- 数据模型、时间模型、约束与示例查询见 [DESIGN.md](DESIGN.md)；数据库优化前后对照见 [docs/db-optimization-report.md](docs/db-optimization-report.md)。
+- 测试：`python -m unittest discover -s tests -v`（80 项，未装 Node 时跳过视图渲染检查）。

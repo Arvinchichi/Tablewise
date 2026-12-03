@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 .env
 benchmark-results.csv
+# Local UI screenshots and the throwaway scripts that drive them.
+.shots/
