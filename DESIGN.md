@@ -4,7 +4,7 @@
 
 Browser → JSON/HTTP → Python WSGI service → SQLite (WAL + foreign keys).
 
-前端没有构建步骤：`index.html` 只是外壳，`core.js` 提供请求、路由、反馈与覆盖层，`manager.js` / `customer.js` 各自渲染一端，`base.css` 是共享令牌与组件，两端各有一份样式补充。视图由脚本渲染，因此两端可以并行开发而不改同一个文件。
+The front end has no build step: `index.html` is just the shell, `core.js` provides requests, routing, feedback and overlays, `manager.js` / `customer.js` each render one side, `base.css` holds the shared tokens and components, and each side has its own supplementary stylesheet. Views are rendered by script, so the two sides can be developed in parallel without editing the same file.
 
 ```mermaid
 erDiagram
@@ -21,80 +21,80 @@ erDiagram
   USERS ||--o| RISK_PROFILES : summarizes
 ```
 
-实体表以用户、餐厅、餐桌、营业时段、预约为中心，字段依赖主键，按 3NF 组织。餐厅与经理是 1:N：关系落在 `users.restaurant_id` 外键；`CHECK((role='manager')=(restaurant_id IS NOT NULL))` 把角色与归属的一致性交给数据库。`service_periods` 按「周几 + 餐段」存本地分钟数，一家餐厅一周最多 14 条；`venue_durations` 是一张只含「这家店卖哪几种坐席时长」的多值表（60/90/120），`restaurants.slot_interval_min` 存起始时间的网格（15–120 分钟）。`dining_tables.active` 是软删除，保留历史预约外键。`waitlist_requests` 只是「有空位请通知我」的请求，**不占用桌位**，因此与 `reservations` 没有外键关系。`attendance_records` 与预约状态是有意的受控冗余；`risk_profiles` 是有意的反规范化缓存；`reservations.confirmed_at/confirmed_by` 与 `status` 正交——「餐厅已确认」不是生命周期状态，取消/改期后仍要能单独判断。
+The entity tables are centred on users, restaurants, dining tables, service periods and reservations; fields depend on the primary key and are organised in 3NF. Restaurant-to-manager is 1:N, expressed by the `users.restaurant_id` foreign key; `CHECK((role='manager')=(restaurant_id IS NOT NULL))` hands role/venue consistency to the database. `service_periods` stores local minutes per weekday + meal period (in the demo data a venue has at most 14 rows per week); the server only forbids same-day overlaps and duplicate labels, and does not limit a day to two periods; `venue_durations` is a multi-valued table holding only "which sitting lengths this venue sells" (60/90/120), and `restaurants.slot_interval_min` holds the start-time grid (15–120 minutes). `dining_tables.active` is a soft delete that keeps the foreign keys of historical reservations. `waitlist_requests` is only a "notify me if a table frees up" request that **holds no table**, so it has no foreign-key relationship with `reservations`. `attendance_records` is deliberate, controlled redundancy alongside reservation state; `risk_profiles` is a deliberate denormalised cache; `reservations.confirmed_at/confirmed_by` is orthogonal to `status` — "confirmed by the restaurant" is not a lifecycle state, and must still be judgeable separately after a cancellation or reschedule.
 
-`reservations` 有两处刻意的反规范化，都由数据库守住一致性：
+`reservations` has two deliberate denormalisations, both kept consistent by the database:
 
-- `restaurant_id` 复制自所属餐桌。门店维度查询（时间线、台账、看板、洞察）因此是一次索引范围扫描，而不是「枚举该店的台、再逐台回查」。两个守卫触发器（插入、改台/改门店）保证它永远等于 `dining_tables.restaurant_id`，种子脚本或手工 SQL 都绕不过。
-- `duration_min` 是 `julianday` 差值的 STORED 生成列，`booking_duration` 触发器要求它属于该店在售时长。不用复合外键，是为了保留「退役某个时长」的自由（设置页会删掉历史仍在用的时长），校验只发生在写预约时。
+- `restaurant_id` is copied from the owning table. Venue-scoped queries (timeline, ledger, dashboard, insights) are therefore a single index range scan instead of "enumerate the venue's tables, then look each one up". Two guard triggers (insert; change table/venue) keep it equal to `dining_tables.restaurant_id`, which seed scripts or hand-written SQL cannot bypass.
+- `duration_min` is a STORED generated column derived from the `julianday` difference, and the `booking_duration` trigger requires it to be one of the venue's sold lengths. A composite foreign key is avoided so that "retiring a length" stays possible (Settings deletes lengths that history still uses); validation happens only when a reservation is written.
 
-`created_at` 记录下单时刻（UTC，与其它时间戳同格式）：提前预订天数、渠道转化、重复提交排查都需要它，且事后无法补算。
+`created_at` records when the booking was made (UTC, same format as the other timestamps): lead time, channel conversion and duplicate-submission checks all need it, and it cannot be reconstructed later.
 
 ## Time model
 
-数据库里的 `start_at` / `end_at` 是没有时区后缀的 UTC ISO 文本，精确到分钟。营业时段用**餐厅本地时钟**表达（周几 + 从午夜起的分钟数），所以每家餐厅带一个 `utc_offset_min`（演示数据为 480，即 UTC+8），服务端用它把 UTC 换算成餐厅时钟再判断营业时段。
+`start_at` / `end_at` in the database are UTC ISO text without a timezone suffix, precise to the minute. Service periods are expressed in the **venue's local clock** (weekday + minutes from midnight), so every restaurant carries a `utc_offset_min` (480 in the demo, i.e. UTC+8), and the server uses it to convert UTC to the venue clock before checking service hours.
 
-不用 IANA 时区名，是因为 Windows 上的 Python 标准库 `zoneinfo` 没有可用时区库，引入 `tzdata` 会破坏「无第三方依赖」。代价是不支持夏令时——本项目面向固定时区的本地演示，这个取舍写在 `README.md` 的限制里。跨午夜的营业时段（例如 22:00–02:00）不支持：`close_min` 必须大于 `open_min`，且一次预约必须落在同一个本地日期内。
+IANA timezone names are not used because Python's standard-library `zoneinfo` has no timezone database on Windows, and pulling in `tzdata` would break "no third-party dependencies". The cost is no DST support — this project targets fixed-offset local demos, and the trade-off is documented in the comments in `schema.sql`. Service periods that cross midnight (22:00–02:00, say) are unsupported: `close_min` must be greater than `open_min`, and a reservation must fall within one local date.
 
 ## Concurrency and consistency
 
-预约写入先执行 `BEGIN IMMEDIATE` 获取 SQLite 写事务，再在应用层检查容量与重叠，最后由数据库触发器兜底。SQLite 串行化写者，其他写者等待最多 15 秒。区间使用 `[start_at,end_at)`，因此前一预约结束时可以立刻开始下一预约。状态取消释放桌位；已完成历史保留占用。
+A reservation write first runs `BEGIN IMMEDIATE` to take SQLite's write transaction, then checks capacity and overlap in the application, with database triggers as the backstop. SQLite serialises writers, and other writers wait up to 15 seconds. Intervals are `[start_at,end_at)`, so the next booking can start the moment the previous one ends. Cancelling frees the table; completed history keeps its occupancy.
 
-触发器有十条，是五类约束各自的「插入 + 更新」一对：**容量**、**重叠**、**营业时段**、**坐席时长**、**门店归属**。成对出现是改期功能的前提——只拦截 INSERT 的话，`UPDATE start_at` 会绕过全部约束。营业时段触发器不依赖应用层参数：它用 `strftime` 按 `restaurants.utc_offset_min` 把 `NEW.start_at` / `NEW.end_at` 换算成本地星期与分钟，要求整段落在同一本地日的某个 `service_periods` 内；坐席时长触发器拿 `duration_min` 生成列去比 `venue_durations`；门店归属触发器保证 `reservations.restaurant_id` 与餐桌一致。这些规则都在库里，因此种子脚本、导入脚本或手工 SQL 都绕不过。改期在一个 `BEGIN IMMEDIATE` 事务里完成；失败回滚，不会留下半改状态。改期还会清空 `confirmed_at`：顾客确认的是那个时间，不是那张桌子。
+There are ten triggers, one insert-plus-update pair for each of five constraint classes: **capacity**, **overlap**, **service hours**, **sitting length**, **venue ownership**. The pairs are what make rescheduling possible — if only INSERT were intercepted, `UPDATE start_at` would bypass every constraint. The service-hours trigger does not depend on application parameters: it uses `strftime` and `restaurants.utc_offset_min` to convert `NEW.start_at` / `NEW.end_at` into local weekday and minutes, and requires the whole interval to fall inside one `service_periods` row on the same local day; the sitting-length trigger compares the `duration_min` generated column against `venue_durations`; the venue-ownership trigger keeps `reservations.restaurant_id` consistent with the table. These rules live in the database, so seed scripts, import scripts or hand-written SQL cannot get around them. A reschedule completes in one `BEGIN IMMEDIATE` transaction; on failure it rolls back and leaves nothing half-changed. A reschedule also clears `confirmed_at`: the customer confirmed that time, not that table.
 
-出席状态的更新、attendance 记录、风险缓存刷新在一个事务中执行。允许取消开始前的预约；到店只能在开始后记录；爽约只能在结束后记录。经理只能操作自己所属餐厅的预约与餐桌；同店多名经理共享同一权限。顾客只能读取自己的预约。
+Attendance updates, the attendance record and the risk-cache refresh run in one transaction. A booking may be cancelled before it starts; attendance can only be recorded after the start; a no-show only after the end. Managers can only touch reservations and tables of their own restaurant; several managers at one venue share the same permissions. Customers can only access their own reservations: they can edit the note while the booking is not in a terminal state, and cancel or reschedule before it starts.
 
 ## Manager workspace
 
-经理登录后直接进入 **Today**，一屏给出「这个班现在要做什么」：
+Managers land directly on **Today**, which answers "what does this shift need now?" in one screen:
 
-- **KPI 条**：`today` 段一次算好四张卡——**今日预订数**与**今日人数**（当天全部非取消，含已记结果的）、**此刻占座**（`start_at <= now < end_at` 的 party_size 之和 / 可售席位数）、**待处理数**。前两张卡的副标题给出「还剩多少」（`remaining_bookings/remaining_guests`），这样一天结束时数字不会归零，也不会与同一屏的时间轴和 `Handled today` 打架。`/api/dashboard` 顶层的 `bookings/guests/customers` 是「所有未来日期」的汇总，只用于人数与风险徽标，不参与这四张卡。
-- **待办清单**（`/api/actions`）：服务端把五类信号按紧急度排序后下发，每条带「事实 + 建议 + 一个动作」：迟到未到（`start_at + 15min` 仍 `booked`）、已结束未记结果（`end_at` 已过仍 `booked`）、一小时内开始、需提前确认的顾客、大桌或有备注。阈值是常量（`LATE_GRACE_MIN`、`IMMINENT_MIN`），便于测试。事实里的时间按餐厅时钟渲染（存的是 UTC，服务端按 `utc_offset_min` 换算）。
-- **已确认与折叠**：「需提前确认」的那一条直接给 `Mark confirmed`，抽屉里也可确认/撤销；已确认、已取消、已记结果的当日订位不再进入待办，折叠到 `Handled today · N` 里。确认只在开席前、只有本店经理可做。
-- **桌台时间轴**（`/api/timeline?date=`）：每桌一行，横轴是营业时段，预订块按餐厅时钟定位；块外圈小于 15 分钟交接的标斜纹（`tight`），落在营业时段外的用虚线弱化。后者现在只作为数据异常的信号——写入路径与触发器都不允许越界，冲突检测同样保留为防御。
-- **台账**（`/api/reservations`）：按天分组，行内给顾客徽标（需提前确认 / 常客 / 首访 / 爽约比）与确认状态，筛选下推为 SQL，`total` 与 `LIMIT` 分开返回，不再静默截断。
-- **设置**：营业时段逐周几增删改（`POST/PATCH/DELETE /api/service-periods`）、订位规则（网格与可售时长，`PATCH /api/settings`）、桌台改容量与停用/启用（有未来预约时拒绝）、候补列表与「通知」。缩短或关闭某天时，若已有未来预订会落到新时段之外，整笔改动被拒绝并报出数量。
-- **洞察**：区间可配（7/14/30/90 天或自定义起止日期，`GET /api/insights?days=|from=&to=`），折线图带纵横坐标轴、网格与每日数字表，来源改饼图，人数段表格给出「完成数 + 爽约率」，以及判定口径说明。序列按天补零：没有预订的日子也是线上的一个点。
+- **KPI bar**: the `today` section computes four cards in one pass — **today's bookings** and **today's guests** (everything not cancelled that day, including recorded outcomes), **seats occupied now** (`start_at <= now < end_at` summed party_size / sellable seats), and **pending count**. The first two cards carry a "how many are left" subtitle (`remaining_bookings/remaining_guests`) so the numbers do not fall to zero at the end of the day and do not fight the timeline and `Handled today` on the same screen. The top-level `bookings/guests/customers` (and `flagged_customers/flagged_ratio`) of `/api/dashboard` are a `booked` summary from now on and do not feed these four cards; the risk badges in ledger rows are computed on the fly by the per-venue `store_stats()`.
+- **To-do list** (`/api/actions`): the server sorts five signal types by urgency and returns each with "fact + advice + one action": late and not arrived (`start_at` passed 15 minutes ago, `end_at` not yet reached, still `booked`), ended without an outcome (`end_at` passed, still `booked`), starting within the hour, guest needs confirmation, large table or has a note. The thresholds are constants (`LATE_GRACE_MIN`, `IMMINENT_MIN`) so they are easy to test. Times in the facts are rendered on the venue clock (UTC is stored; the server converts with `utc_offset_min`).
+- **Confirmed and folded**: the "needs confirmation" item gets `Mark confirmed` directly, and the drawer can confirm/undo as well; confirmed, cancelled and recorded bookings for the day leave the to-do list and fold into `Handled today · N`. Confirmation is only possible before the start and only by a manager of that venue.
+- **Table timeline** (`/api/timeline?date=`): one row per table, service hours on the horizontal axis, booking blocks positioned on the venue clock; blocks whose handover is under 15 minutes get hatching (`tight`), and blocks outside service hours are faded with a dashed border. The latter now only signals a data anomaly — neither the write path nor the triggers allow an out-of-hours block, and conflict detection stays as defence.
+- **Ledger** (`/api/reservations`): grouped by day; rows carry the guest badge (needs confirmation / regular / first visit / no-show ratio) and the confirmation state; filters are pushed down into SQL and `total` is returned separately from `LIMIT`, so nothing is silently truncated.
+- **Settings**: service hours (add/edit/delete per weekday, `POST/PATCH/DELETE /api/service-periods`), booking rules (grid and sellable lengths, `PATCH /api/settings`), table capacity, deactivate/activate (deactivation is refused while future bookings remain), waitlist and "notify". When a day is shortened or closed and existing future bookings would fall outside the new hours, the whole change is rejected and the number of affected bookings is reported.
+- **Insight**: the range is configurable (7/14/30/90 days or a custom start/end date, `GET /api/insights?days=|from=&to=`); the line chart has both axes, a grid and a per-day table, sources are a pie chart, the party-size table gives "completed + no-show rate", and the rule is explained. Series are zero-filled: a day with no bookings is still a point on the line.
 
-状态操作由时间窗决定，前端不再自己拼按钮：未开始 → 取消；已开始未结束 → 到店；已结束 → 到店 / 爽约。提交后该行锁定为结果。这修掉了旧版「结束后同时出现 Attended 与 No-show」的问题。
+State actions are decided by the time window; the front end no longer assembles buttons itself: not started → cancel; started but not ended → attended; ended → attended / no-show. After submitting, that row locks to its outcome. This fixes the old bug where Attended and No-show appeared together after the end.
 
 ## Guest history and no-show signal
 
-规则：某顾客在**该餐厅**最近 20 次已完成预约（attended/no_show）中，完成次数 ≥ 3 且爽约比例 ≥ 30% 时标记为「需提前确认」。取消与尚未结束的 booked 不计入分母。
+Rule: a guest is flagged "needs confirmation" when, among their last 20 completed bookings (attended/no_show) **at that restaurant**, at least 3 are completed and the no-show ratio is at least 30%. Cancellations and unfinished `booked` rows are excluded from the denominator.
 
-**按餐厅而不是跨店计算**是有意的：经理必须能用自己看得见的证据解释一个徽标，跨店聚合会让「本店的行家」变成无法申辩的标签，也会把别家店的经营数据泄露给这家店。`store_stats()` 用窗口函数（`ROW_NUMBER() OVER (PARTITION BY user_id ...)`）取每人的最近 20 条，一次查询覆盖整页。
+**Computing per restaurant rather than across venues** is deliberate: a manager must be able to explain a badge with evidence they can see; cross-venue aggregation would turn a regular at one venue into an indefensible label and would leak other venues' business data to this one. `store_stats()` uses a window function (`ROW_NUMBER() OVER (PARTITION BY user_id ...)`) to take each guest's latest 20 rows in one query for the whole page.
 
-`risk_profiles` 仍是全站级缓存（`refresh_risk()` 在终态变更时刷新），只用于顾客查看自己的记录（`/api/me/records`）；经理端不读它。措辞上避免「flag / risky」，统一为「Needs confirmation」，并在详情抽屉里给出样本量。
+`risk_profiles` is still a site-wide cache (`refresh_risk()` refreshes it on terminal transitions), but the customer records page (`/api/me/records`) only reads its `updated_at`; the badge itself is computed on the fly from the same per-venue window, and the manager side does not read it. The wording avoids "flag / risky" and consistently says "Needs confirmation", with the sample size shown in the detail drawer.
 
-这是可解释的课程规则，不是训练出的预测模型；不使用人口学特征，不做自动拒单，不跨店共享。
+This is an explainable course rule, not a trained prediction model; it uses no demographic features, never auto-declines a booking, and is not shared across venues.
 
 ## Customer journey
 
-搜索 → 餐厅详情（营业时间、地址、电话、人均、**坐席时长**、可订时段）→ 选时段 → **确认步骤**（时间、**时长**、桌号、人数、备注、政策）→ 提交。查询结果卡片不再直接下单——旧版点一下桌号就写库，误触即订。坐席时长来自 `venue_durations`，换时长会重新算「最后一个还能开席的时间」：120 分钟的桌子比 60 分钟的更早收。时段条按餐段分组，展示当日整段网格（`open` / `full` / `past`）：满位灰显且可点开就近时段与候补，顾客端不再只看到前六个可订时间。
+Search → restaurant details (hours, address, phone, price level, **sitting lengths**, available slots) → pick a slot → **confirmation step** (time, **length**, table, party, note, policy) → submit. Result cards no longer book directly — the old version wrote to the database on a single tap on a table, so a mis-tap booked. Sitting lengths come from `venue_durations`; changing the length recomputes "the last time a sitting can still start": a 120-minute table closes earlier than a 60-minute one. The slot strip is grouped by meal period and shows the day's whole grid (times already past are no longer listed; only `open` / `full` remain): sold-out slots are greyed out and can be opened for nearby times and the waitlist, so the guest no longer sees only the first six bookable times.
 
-没有空位时给出邻近时段，并提供「有空位通知我」：写入 `waitlist_requests`，**不锁位**，返回文案明确写「This does not hold a table」。经理在设置页可以把请求标记为已通知。
+When nothing is free, nearby slots are offered alongside "notify me when a table frees up": this writes `waitlist_requests`, **locks no table**, and the response copy says explicitly "This does not hold a table". Managers can mark a request as notified on the Settings page.
 
-「我的预订」按 Upcoming / Past 分卡，支持取消（二次确认）、加备注、下载 `.ics`；被餐厅确认过的订位会显示 `Confirmed by restaurant`。页脚显示顾客自己的到店记录与判定口径——被评估的人应该能看到同一份数据。
+"My bookings" is split into Upcoming / Past, supports cancelling (with a second confirmation), adding a note and downloading `.ics`; bookings confirmed by the restaurant show `Confirmed by restaurant`. The bottom of the page shows the guest's own visit history and the rule behind it — the person being assessed should be able to see the same data.
 
 ## Rendering model
 
-没有框架，所以「不刷新整页」必须自己实现。`core.js` 把渲染分成两种：
+There is no framework, so "don't reload the whole page" has to be implemented by hand. `core.js` splits rendering into two modes:
 
-- **硬渲染**（`render()`）：切换页面时用。清空 `#view`、画骨架屏、再建新页面。导航本来就要换内容，骨架屏在这里是诚实的。
-- **软渲染**（`refresh()`）：同一页数据变了之后用。新页面先在屏幕外建好（一个游离的 `div`），成功后再**一次性**换进去；期间读者看到的页面一像素不动。失败时保留旧页面并只弹提示，不用错误页顶掉一张能用的界面。滚动位置在换入前记下、换入后恢复——旧版整页重建会把长页面（设置、洞察）弹回顶部。同时用递增的 `renderSeq` 丢弃过期响应：连点两下时先发的请求不许覆盖后发的。
+- **Hard render** (`render()`): used when switching pages. Clear `#view`, paint a skeleton, then build the new page. Navigation changes the content anyway, so a skeleton is honest here.
+- **Soft render** (`refresh()`): used when data on the same page changes. The new page is built off-screen (a detached `div`) and swapped in **all at once** on success; meanwhile the page the reader sees does not move a pixel. On failure the old page is kept and only a notice is shown, rather than replacing a working screen with an error page. Scroll position is recorded before the swap and restored after it — the old full rebuild used to throw long pages (Settings, Insight) back to the top. An increasing `renderSeq` discards stale responses: on a double click the earlier request must not overwrite the later one.
 
-高频控件根本不走整页渲染，只改自己那一块：
+Frequently used controls skip page rendering entirely and change only their own region:
 
-- 台账的筛选：`scope/status/table` 的 `<select>` 节点不重建，换的只有下方的结果区与「N booking(s) match」。
-- 时间轴的日期箭头：只请求并替换时间轴，KPI、待办、表头都不动。
-- 顾客端的 party / date / sitting：只重画时段条，控件保留节点与焦点；点某个时段只翻转 `aria-pressed`，不重建整条时段。
-- 洞察的区间：只换报告区，日期输入框跟着回显。
+- Ledger filters: the `scope/status/table` `<select>` nodes are not rebuilt; only the results area and the "N booking(s) match" line change.
+- Timeline date arrows: only the timeline is requested and replaced; KPIs, to-dos and headers stay put.
+- Customer party / date / sitting: only the slot strip is redrawn, keeping the control nodes and focus; clicking a slot only flips `aria-pressed` instead of rebuilding the whole strip.
+- Insight range: only the report area changes, and the date inputs are echoed back.
 
-等待超过 140 ms 才给 `.is-busy` 变暗；本地请求通常 10 ms 内返回，所以正常情况下屏幕完全不闪。骨架屏只留给「本来就没有内容」的首次加载。提示消息（`#status`）是固定在底部的浮层，不再占据文档流——否则每次操作都会把页面往下推 58 px 再弹回去。
+`.is-busy` dimming only appears after 140 ms; local requests usually return within 10 ms, so in the normal case the screen does not flicker at all. Skeletons are reserved for the first load, when there is genuinely nothing to show. Notices (`#status`) are a fixed overlay at the bottom and no longer occupy document flow — otherwise every action would push the page down 58 px and bounce it back.
 
 ## Accessibility and constraints
 
-页面用 `role="status"` 播报状态，字段错误用 `role="alert"` 并就近显示；表格有 `caption` 与 `th[scope]`，窄屏用 `stack-mobile` 堆成卡片；`*:focus-visible` 有可见描边；指针目标 ≥ 40px 高。零第三方依赖：没有框架、图标库、图表库或 CDN 请求，时间轴和折线图都是手写 DOM/SVG。
+The page announces state with `role="status"`; field errors use `role="alert"` and appear next to the field; tables have `caption` and `th[scope]`, and narrow screens stack rows into cards with `stack-mobile`; `*:focus-visible` has a visible outline; primary buttons and regular inputs are 40 px tall, while `.btn-small` and the small buttons in the timeline and service hours are 28–38 px. Zero third-party dependencies: no framework, icon library, chart library or CDN requests — the timeline and line chart are hand-written DOM/SVG.
 
 ## Indexes and sample queries
 
@@ -103,7 +103,7 @@ erDiagram
 SELECT * FROM reservations WHERE user_id = 1 ORDER BY start_at DESC LIMIT 20;
 
 -- A manager's ledger: every booking of the restaurant the manager belongs to.
--- No table join is needed for the filter: idx_res_venue_status_start covers it.
+-- No table join is needed for the filter: idx_res_venue_start supplies the filter and the order.
 SELECT * FROM reservations WHERE restaurant_id = ? ORDER BY start_at DESC LIMIT 200;
 
 -- Today's timeline for one venue (idx_res_venue_start on restaurant_id,start_at).
@@ -134,6 +134,7 @@ JOIN dining_tables t ON t.id = r.table_id JOIN restaurants s ON s.id = t.restaur
 WHERE NOT EXISTS (
   SELECT 1 FROM service_periods p WHERE p.restaurant_id = s.id
     AND p.weekday = (CAST(strftime('%w', r.start_at, (s.utc_offset_min || ' minutes')) AS INTEGER) + 6) % 7
+    AND date(r.start_at, (s.utc_offset_min || ' minutes')) = date(r.end_at, (s.utc_offset_min || ' minutes'))
     AND p.open_min <= CAST(strftime('%H', r.start_at, (s.utc_offset_min || ' minutes')) AS INTEGER) * 60
                    + CAST(strftime('%M', r.start_at, (s.utc_offset_min || ' minutes')) AS INTEGER)
     AND p.close_min >= CAST(strftime('%H', r.end_at, (s.utc_offset_min || ' minutes')) AS INTEGER) * 60
@@ -145,22 +146,18 @@ SELECT id, start_at FROM reservations
 WHERE restaurant_id = ? AND status = 'booked' AND confirmed_at IS NULL AND end_at <= ?;
 ```
 
-索引与计划是在 6 万行数据上量出来的，不是按 DDL 猜的：逐条 `DROP INDEX` 再测之后，只有 `idx_res_venue_start`、`idx_res_venue_status_start`、`idx_res_user_venue_status` 三条留了下来，其中「按台 + start_at」那条反而让可订时段查询慢了一倍（覆盖索引变回表）。台账的最终计划依赖 `ANALYZE` 的统计信息，所以每次 `--init` 末尾都会执行 `ANALYZE`。完整的前后数据、被否决的候选与复现命令见 [`docs/db-optimization-report.md`](docs/db-optimization-report.md)。
+Indexes and plans were measured on 60,000 rows, not guessed from the DDL: of the venue/customer-dimension indexes added during optimisation, only `idx_res_venue_start`, `idx_res_venue_status_start` and `idx_res_user_venue_status` were kept; the tried "per-table + start_at" candidate actually made the availability query twice as slow (a covering index fell back to the table) and was rejected. The ledger's final plan depends on `ANALYZE` statistics, so every `--init` ends with `ANALYZE`. Full before/after numbers, rejected candidates and reproduction commands are in [`docs/db-optimization-report.md`](docs/db-optimization-report.md).
 
 ## Performance notes
 
-大数据档（`python app.py --init --profile large`）用于压测与演示：12 店、144 台、515 个账号、约 6 万条预约。`bench_db.py` 走 `dispatch()` 的真实请求路径取样，输出 JSON 便于逐次对比。在这份数据上，优化前后：台账首页 396 → 38 ms、深翻页 1780 → 34 ms、时间轴 17.0 → 13.7 ms，写路径不变（12.0 ms）。
+The large profile (`python app.py --init --profile large`) is for load testing and demos: 12 restaurants, 144 tables, 515 accounts, about 60,000 reservations. `bench_db.py` samples the real request path through `dispatch()` and writes JSON for run-to-run comparison. On that data, before and after optimisation: ledger first page 396 → 38 ms, deep pagination 1780 → 34 ms, timeline 17.0 → 13.7 ms, write path unchanged (12.0 ms).
 
 ## Security and scope
 
-PBKDF2-SHA256（200000 次、随机盐）、随机会话令牌、8 小时过期、HttpOnly/SameSite Cookie、写接口自定义头（且不启用 CORS）、参数化 SQL、基于角色和资源归属的权限检查。
+PBKDF2-SHA256 (200,000 iterations, random salt), random session tokens, 8-hour expiry, HttpOnly/SameSite cookies, a custom header on write endpoints (with CORS disabled), parameterised SQL, and role- and ownership-based authorisation.
 
-`PATCH` 也走同一套校验：`/api/tables/{id}`、`/api/reservations/{id}`、`/api/service-periods/{id}` 与 `/api/settings` 都要求会话中的餐厅/用户与资源归属一致；顾客只能改自己的备注，经理只能改自己餐厅的桌台、营业时段与规则，也只有本店经理能标记「已确认」。删除营业时段走 `DELETE /api/service-periods/{id}`，同样要求自定义请求头与会话。
+`PATCH` goes through the same checks: `/api/tables/{id}`, `/api/reservations/{id}`, `/api/service-periods/{id}` and `/api/settings` all require the restaurant/user in the session to match the resource owner; customers may only edit their own notes, managers may only edit their own venue's tables, service hours and rules, and only that venue's managers can mark "confirmed". Deleting a service period uses `DELETE /api/service-periods/{id}`, which likewise requires the custom header and a session.
 
-这是本地教学实现：内存会话只适用于单进程；无公开注册、密码重置、登录限速、支付、短信/邮件通知、评价与餐厅假日日历（只有周几的常规营业时段）。标准库 WSGI server 仅监听 localhost。实际部署应使用生产服务、TLS、持久会话和限速。
+This is a local teaching implementation: in-memory sessions only suit a single process; there is no public registration, password reset, login rate limiting, payment, SMS/email notifications, reviews, or restaurant holiday calendar (only regular weekly service hours). The standard-library WSGI server listens on localhost only. A real deployment should use a production server, TLS, persistent sessions and rate limiting.
 
-SQLite 适合可复现课堂演示，写吞吐受单写者模型限制。扩展到 PostgreSQL 时应考虑排他区间约束、`tstzrange` 与数据库事务重试。
-
-## References
-
-Python documentation: sqlite3（含窗口函数）、wsgiref、hashlib、unittest。SQLite documentation: transactions、WAL、CREATE TRIGGER、EXPLAIN QUERY PLAN、window functions。实现只使用标准库；前端无任何外部资源。调研依据见 [`docs/ux-research.md`](docs/ux-research.md)，改动项见 [`docs/ux-revision-plan.md`](docs/ux-revision-plan.md)。
+SQLite suits a reproducible classroom demo, and write throughput is limited by the single-writer model. Extending to PostgreSQL should consider exclusion range constraints, `tstzrange` and transaction retries.
